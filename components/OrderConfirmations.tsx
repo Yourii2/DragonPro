@@ -500,6 +500,10 @@ const SmallOrderCard: React.FC<{
   return (
     prevProps.selected === nextProps.selected &&
     prevProps.assignment.id === nextProps.assignment.id &&
+    prevProps.assignment.status === nextProps.assignment.status &&
+    prevProps.assignment.order?.status === nextProps.assignment.order?.status &&
+    prevProps.assignment.order?.total === nextProps.assignment.order?.total &&
+    prevProps.assignment.order?.notes === nextProps.assignment.order?.notes &&
     prevProps.actionDisabled === nextProps.actionDisabled
   );
 });
@@ -1132,6 +1136,11 @@ const OrderConfirmations: React.FC = () => {
         setOrdersToPrint(selectedOrders);
         return;
       }
+    }
+
+    if (selectedRepId) {
+      Swal.fire('تنبيه', 'لا توجد أوردرات نشطة لهذا المندوب للطباعة حالياً.', 'info');
+      return;
     }
 
     try {

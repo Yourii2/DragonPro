@@ -3342,8 +3342,10 @@ function confirmation_validate_stock_for_orders(PDO $pdo, int $warehouseId, arra
                 COALESCE(SUM(oi.quantity),0) AS reserved_qty
             FROM order_items oi
             JOIN order_confirmation_assignments oca ON oi.order_id = oca.order_id
+            JOIN orders o_res ON o_res.id = oca.order_id
             WHERE oca.status = 'assigned'
               AND DATE(oca.assigned_at) = CURDATE()
+              AND o_res.status NOT IN ('with_rep', 'in_delivery', 'delivered', 'partial', 'partial_return', 'returned_with_rep', 'cancelled')
               AND oi.product_id IN ($placeholders)
               AND (oca.warehouse_id IS NULL OR oca.warehouse_id = ?)
               $excludeCond
@@ -3439,7 +3441,7 @@ function refresh_rep_daily_journal_status_counts($pdo, $journalId) {
              pieces_postponed = ?,
              postponed_value = ?,
              orders_returned_count = ?
-         WHERE id = ?",
+         WHERE id = ? AND is_closed = 0",
         [$deliveredCount, $defOrdersCount, $defPieces, $defValue, $returnedCount, $journalId]
     );
 }
@@ -11787,12 +11789,20 @@ switch ($module) {
             $orderRow = $ordStmt->fetch(PDO::FETCH_ASSOC);
             if (!$orderRow) { http_response_code(404); echo json_encode(['success'=>false,'message'=>'Order not found']); break; }
 
+            $ordStatusPre = strtolower(trim((string)($orderRow['status'] ?? '')));
+            if (in_array($ordStatusPre, ['delivered', 'returned', 'full_return', 'cancelled'], true)) {
+                http_response_code(409);
+                echo json_encode(['success' => false, 'message' => "لا يمكن تنفيذ مرتجع جزئي على أوردر حالته الحالية ({$ordStatusPre})."]);
+                break;
+            }
+
             // optional: ensure rep matches
             if ($repId && intval($orderRow['rep_id'] ?? 0) !== $repId) {
                 // allow but warn — for safety, require rep to match if provided
                 http_response_code(400); echo json_encode(['success'=>false,'message'=>'rep_id does not match order.rep_id']); break;
             }
 
+            assert_order_not_in_closed_journal($pdo, $orderId, $repId ?: intval($orderRow['rep_id'] ?? 0));
 
             // Pre-flight DDL: run table checks BEFORE beginTransaction
             ensure_rep_journal_orders_table($pdo);
@@ -11800,6 +11810,22 @@ switch ($module) {
 
             try {
                 $pdo->beginTransaction();
+                $lockedOrdRow = execute_query($pdo, "SELECT * FROM orders WHERE id = ? FOR UPDATE", [$orderId])->fetch(PDO::FETCH_ASSOC);
+                if (!$lockedOrdRow) {
+                    $pdo->rollBack();
+                    http_response_code(404);
+                    echo json_encode(['success' => false, 'message' => 'Order not found']);
+                    break;
+                }
+                $orderRow = $lockedOrdRow;
+                $ordStatusLocked = strtolower(trim((string)($orderRow['status'] ?? '')));
+                if (in_array($ordStatusLocked, ['delivered', 'returned', 'full_return', 'cancelled'], true)) {
+                    $pdo->rollBack();
+                    http_response_code(409);
+                    echo json_encode(['success' => false, 'message' => "لا يمكن تنفيذ مرتجع جزئي على أوردر حالته الحالية ({$ordStatusLocked})."]);
+                    break;
+                }
+
                 $returnedValue = 0.0;
                 $returnedPieces = 0; // track total pieces returned in this operation
 
@@ -11810,6 +11836,9 @@ switch ($module) {
                     : 'COALESCE(SUM(quantity), 0)';
                 $stmtTotalBefore = execute_query($pdo, "SELECT {$totalPiecesExpr} FROM order_items WHERE order_id = ?", [$orderId]);
                 $totalOrderPiecesBefore = intval($stmtTotalBefore->fetchColumn());
+                $deliveredPiecesBefore = $hasDeliveredQuantity
+                    ? intval(execute_query($pdo, "SELECT COALESCE(SUM(COALESCE(delivered_quantity, 0)), 0) FROM order_items WHERE order_id = ?", [$orderId])->fetchColumn())
+                    : 0;
 
                 foreach ($items as $it) {
                     // Support multiple naming conventions and per-line targeting
@@ -11883,8 +11912,8 @@ switch ($module) {
                 }
 
                 if ($returnedValue > 0) {
-                    // Record transaction adjusting rep account for the partial return
-                    execute_query($pdo, "UPDATE orders SET total_amount = (COALESCE(total_amount,0) - ?) WHERE id = ?", [$returnedValue, $orderId]);
+                    // Record transaction adjusting rep account for the partial return (clamp total_amount >= 0)
+                    execute_query($pdo, "UPDATE orders SET total_amount = GREATEST(0, COALESCE(total_amount,0) - ?) WHERE id = ?", [$returnedValue, $orderId]);
                     // Record transaction adjusting rep account for the partial return
                     try {
                         // Consignment model: returned goods CREDIT the Rep (decrease debt)
@@ -11936,97 +11965,87 @@ switch ($module) {
                     }
                 }
 
-                $pdo->commit();
+                // Determine if full or partial return BEFORE committing so order/journal stay atomic
+                $remainStmt = execute_query($pdo, "SELECT COALESCE(SUM(quantity), 0) FROM order_items WHERE order_id = ?", [$orderId]);
+                $remainingPiecesAfter = intval($remainStmt->fetchColumn());
+                $isFullReturn = ($remainingPiecesAfter <= 0) && ($deliveredPiecesBefore <= 0);
 
-                // After commit: determine if full or partial return using the BEFORE state
-                try {
-                    // Check if there are any remaining items left in order_items for this order
-                    $remainStmt = execute_query($pdo, "SELECT COALESCE(SUM(quantity), 0) FROM order_items WHERE order_id = ?", [$orderId]);
-                    $remainingPiecesAfter = intval($remainStmt->fetchColumn());
-                    $isFullReturn = ($remainingPiecesAfter <= 0) || ($returnedPieces >= $totalOrderPiecesBefore);
+                $targetStatus = $isFullReturn ? 'returned' : 'partial';
+                $returnedStatusVal = pick_allowed_enum($pdo, 'orders', 'status', $targetStatus, ['returned','partial','with_rep','pending']);
+                
+                $updFields = "status = '$returnedStatusVal'";
+                if (column_exists($pdo, 'orders', 'updated_at')) $updFields .= ", updated_at = NOW()";
+                execute_query($pdo, "UPDATE orders SET $updFields WHERE id = ?", [$orderId]);
 
-                    $targetStatus = $isFullReturn ? 'returned' : 'partial';
-                    $returnedStatusVal = pick_allowed_enum($pdo, 'orders', 'status', $targetStatus, ['returned','partial','with_rep','pending']);
-                    
-                    $updFields = "status = '$returnedStatusVal'";
-                    if (column_exists($pdo, 'orders', 'updated_at')) $updFields .= ", updated_at = NOW()";
-                    execute_query($pdo, "UPDATE orders SET $updFields WHERE id = ?", [$orderId]);
+                if (table_exists($pdo, 'rep_journal_orders')) {
+                    $journalRepId = $repId ? intval($repId) : intval($orderRow['rep_id'] ?? 0);
+                    $journalStatus = $isFullReturn ? 'full_return' : 'partial_return';
+                    $journalNow = date('Y-m-d');
+                    $journalNowTime = date('H:i:s');
+                    $journalEmployee = $_SESSION['user']['name'] ?? null;
 
-
-                    if (table_exists($pdo, 'rep_journal_orders')) {
-                        $journalRepId = $repId ? intval($repId) : intval($orderRow['rep_id'] ?? 0);
-                        $journalStatus = $isFullReturn ? 'full_return' : 'partial_return';
-                        $journalNow = date('Y-m-d');
-                        $journalNowTime = date('H:i:s');
-                        $journalEmployee = $_SESSION['user']['name'] ?? null;
-
-                        $journalRow = null;
-                        if ($journalRepId > 0) {
-                            $journalRow = execute_query($pdo,
-                                "SELECT id, journal_id, rep_id FROM rep_journal_orders WHERE rep_id = ? AND order_id = ? ORDER BY id DESC LIMIT 1",
-                                [$journalRepId, $orderId]
-                            )->fetch(PDO::FETCH_ASSOC);
+                    $targetJournalId = 0;
+                    if ($journalRepId > 0 && table_exists($pdo, 'rep_daily_journal')) {
+                        $openJournalRow = execute_query($pdo,
+                            "SELECT id FROM rep_daily_journal WHERE rep_id = ? AND is_closed = 0 ORDER BY id DESC LIMIT 1",
+                            [$journalRepId]
+                        )->fetch(PDO::FETCH_ASSOC);
+                        if ($openJournalRow) {
+                            $targetJournalId = intval($openJournalRow['id']);
                         }
-                        if (!$journalRow) {
-                            $journalRow = execute_query($pdo,
-                                "SELECT id, journal_id, rep_id FROM rep_journal_orders WHERE order_id = ? ORDER BY id DESC LIMIT 1",
-                                [$orderId]
-                            )->fetch(PDO::FETCH_ASSOC);
-                        }
+                    }
 
-                        $targetJournalId = 0;
-                        if ($journalRepId > 0 && table_exists($pdo, 'rep_daily_journal')) {
-                            $openJournalRow = execute_query($pdo,
-                                "SELECT id FROM rep_daily_journal WHERE rep_id = ? AND is_closed = 0 ORDER BY id DESC LIMIT 1",
-                                [$journalRepId]
-                            )->fetch(PDO::FETCH_ASSOC);
-                            if ($openJournalRow) {
-                                $targetJournalId = intval($openJournalRow['id']);
-                            }
-                        }
-                        if ($targetJournalId <= 0 && $journalRow) {
-                            $targetJournalId = intval($journalRow['journal_id'] ?? 0);
-                        }
+                    $journalRow = null;
+                    if ($journalRepId > 0 && $targetJournalId > 0) {
+                        $journalRow = execute_query($pdo,
+                            "SELECT id, journal_id, rep_id FROM rep_journal_orders WHERE rep_id = ? AND order_id = ? AND journal_id = ? LIMIT 1",
+                            [$journalRepId, $orderId, $targetJournalId]
+                        )->fetch(PDO::FETCH_ASSOC);
+                    }
+                    if (!$journalRow && $journalRepId > 0) {
+                        $journalRow = execute_query($pdo,
+                            "SELECT rjo.id, rjo.journal_id, rjo.rep_id, COALESCE(rdj.is_closed, 0) AS is_closed
+                             FROM rep_journal_orders rjo
+                             LEFT JOIN rep_daily_journal rdj ON rdj.id = rjo.journal_id
+                             WHERE rjo.rep_id = ? AND rjo.order_id = ?
+                             ORDER BY rjo.id DESC LIMIT 1",
+                            [$journalRepId, $orderId]
+                        )->fetch(PDO::FETCH_ASSOC);
+                    }
 
-                        if ($journalRow && intval($journalRow['id'] ?? 0) > 0) {
-                            if ($targetJournalId > 0) {
-                                execute_query($pdo,
-                                    "UPDATE rep_journal_orders
-                                     SET rep_id = ?, journal_id = ?, status = ?, event_date = ?, event_time = ?, employee = ?, notes = ?, 
-                                         returned_pieces = COALESCE(returned_pieces, 0) + ?, 
-                                         returned_value = COALESCE(returned_value, 0) + ?
-                                     WHERE id = ?",
-                                    [$journalRepId > 0 ? $journalRepId : intval($journalRow['rep_id'] ?? 0), $targetJournalId, $journalStatus, $journalNow, $journalNowTime, $journalEmployee, $notes, $returnedPieces, $returnedValue, intval($journalRow['id'])]
-                                );
-                            } else {
-                                execute_query($pdo,
-                                    "UPDATE rep_journal_orders
-                                     SET rep_id = ?, status = ?, event_date = ?, event_time = ?, employee = ?, notes = ?, 
-                                         returned_pieces = COALESCE(returned_pieces, 0) + ?, 
-                                         returned_value = COALESCE(returned_value, 0) + ?
-                                     WHERE id = ?",
-                                    [$journalRepId > 0 ? $journalRepId : intval($journalRow['rep_id'] ?? 0), $journalStatus, $journalNow, $journalNowTime, $journalEmployee, $notes, $returnedPieces, $returnedValue, intval($journalRow['id'])]
-                                );
-                            }
+                    if ($targetJournalId > 0) {
+                        if ($journalRow && intval($journalRow['id'] ?? 0) > 0 && intval($journalRow['is_closed'] ?? 0) === 0) {
+                            execute_query($pdo,
+                                "UPDATE rep_journal_orders
+                                 SET rep_id = ?, journal_id = ?, status = ?, event_date = ?, event_time = ?, employee = ?, notes = ?, 
+                                     returned_pieces = COALESCE(returned_pieces, 0) + ?, 
+                                     returned_value = COALESCE(returned_value, 0) + ?
+                                 WHERE id = ?",
+                                [$journalRepId, $targetJournalId, $journalStatus, $journalNow, $journalNowTime, $journalEmployee, $notes, $returnedPieces, $returnedValue, intval($journalRow['id'])]
+                            );
                         } elseif ($journalRepId > 0) {
                             execute_query($pdo,
                                 "INSERT INTO rep_journal_orders (journal_id, rep_id, order_id, status, event_date, event_time, employee, notes, returned_pieces, returned_value)
-                                 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
-                                [$targetJournalId > 0 ? $targetJournalId : null, $journalRepId, $orderId, $journalStatus, $journalNow, $journalNowTime, $journalEmployee, $notes, $returnedPieces, $returnedValue]
+                                 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                                 ON DUPLICATE KEY UPDATE
+                                   status = VALUES(status),
+                                   event_date = VALUES(event_date),
+                                   event_time = VALUES(event_time),
+                                   employee = VALUES(employee),
+                                   notes = VALUES(notes),
+                                   returned_pieces = COALESCE(returned_pieces, 0) + VALUES(returned_pieces),
+                                   returned_value = COALESCE(returned_value, 0) + VALUES(returned_value)",
+                                [$targetJournalId, $journalRepId, $orderId, $journalStatus, $journalNow, $journalNowTime, $journalEmployee, $notes, $returnedPieces, $returnedValue]
                             );
                         }
-
                     }
-                } catch (Exception $e) {}
+                }
 
                 // Log lifecycle event for this return so the rep attribution is recorded in history
                 try {
-                    // prefer explicit repId from payload when provided
                     $histRepId = $repId ? intval($repId) : (isset($orderRow['rep_id']) ? intval($orderRow['rep_id']) : null);
                     log_order_history($pdo, $orderId, 'returned', 'partial_return', $notes ?: null, $histRepId);
-                } catch (Exception $e) {
-                    // ignore history insertion failures
-                }
+                } catch (Exception $e) {}
 
                 if ($pdo->inTransaction()) {
                     $pdo->commit();
@@ -12088,6 +12107,13 @@ switch ($module) {
                 echo json_encode(['success' => false, 'message' => 'الطلب غير موجود']);
                 break;
             }
+            $exchOrdStatus = strtolower(trim((string)($orderRow['status'] ?? '')));
+            if (in_array($exchOrdStatus, ['delivered', 'returned', 'full_return', 'cancelled'], true)) {
+                http_response_code(409);
+                echo json_encode(['success' => false, 'message' => "لا يمكن تنفيذ استبدال على أوردر حالته الحالية ({$exchOrdStatus})."]);
+                break;
+            }
+            assert_order_not_in_closed_journal($pdo, $orderId, intval($orderRow['rep_id'] ?? 0));
 
             // 2. Fetch Old Item (from order_items)
             $oldOiId = intval($oldItemInput['order_item_id'] ?? 0);
@@ -12196,28 +12222,46 @@ switch ($module) {
                     execute_query($pdo, "UPDATE orders SET status = ?, total_amount = ? WHERE id = ?", [$nextOrderStatus, $newTotalAmount, $orderId]);
                 }
 
+                // Adjust rep custody ledger for the exchange price difference
+                $oldTotalAmount = floatval($orderRow['total_amount'] ?? 0);
+                $exchangeDelta = round($newTotalAmount - $oldTotalAmount, 2);
+                if ($repId > 0 && abs($exchangeDelta) > 0.001) {
+                    // Positive delta means order value increased (more debt on rep -> negative transaction amount)
+                    $txAmount = -1 * $exchangeDelta;
+                    $txType = $exchangeDelta > 0
+                        ? pick_allowed_enum($pdo, 'transactions', 'type', 'rep_assignment', ['rep_assignment', 'rep_settlement', 'sale', 'payment_in', 'payment_out'])
+                        : pick_allowed_enum($pdo, 'transactions', 'type', 'rep_return_credit', ['rep_return_credit', 'rep_settlement', 'rep_payment_in', 'payment_in']);
+                    $relLocal = pick_allowed_enum($pdo, 'transactions', 'related_to_type', 'rep', ['rep', 'employee', 'none']);
+                    execute_query(
+                        $pdo,
+                        "INSERT INTO transactions (type, warehouse_id, treasury_id, related_to_type, related_to_id, amount, transaction_date, details)
+                         VALUES (?, ?, ?, ?, ?, ?, NOW(), ?)",
+                        [$txType, $warehouseId ?: null, null, $relLocal, $repId, $txAmount, json_encode(['subtype' => 'exchange_diff', 'order_id' => $orderId, 'delta' => $exchangeDelta, 'notes' => $notes, 'model' => 'consignment'], JSON_UNESCAPED_UNICODE)]
+                    );
+                }
+
                 if ($repId > 0 && table_exists($pdo, 'rep_journal_orders')) {
                     $openJrnl = execute_query($pdo, "SELECT id FROM rep_daily_journal WHERE rep_id = ? AND is_closed = 0 ORDER BY id DESC LIMIT 1", [$repId])->fetch(PDO::FETCH_ASSOC);
                     $targetJournalId = $openJrnl ? intval($openJrnl['id']) : 0;
-                    
-                    $jRow = execute_query($pdo, "SELECT id FROM rep_journal_orders WHERE order_id = ? AND rep_id = ? ORDER BY id DESC LIMIT 1", [$orderId, $repId])->fetch(PDO::FETCH_ASSOC);
-                    if ($jRow) {
-                        execute_query($pdo,
-                            "UPDATE rep_journal_orders 
-                             SET status = 'with_rep',
-                                 journal_id = COALESCE(NULLIF(?, 0), journal_id),
-                                 delivered_pieces = 0, delivered_value = 0,
-                                 returned_pieces = 0, returned_value = 0,
-                                 event_date = CURDATE(), event_time = CURTIME() 
-                             WHERE id = ?",
-                            [$targetJournalId, intval($jRow['id'])]
-                        );
-                    } else {
-                        execute_query($pdo,
-                            "INSERT INTO rep_journal_orders (journal_id, rep_id, order_id, status, delivered_pieces, delivered_value, returned_pieces, returned_value, event_date, event_time) 
-                             VALUES (?, ?, ?, 'with_rep', 0, 0, 0, 0, CURDATE(), CURTIME())",
-                            [$targetJournalId, $repId, $orderId]
-                        );
+                    if ($targetJournalId > 0) {
+                        $jRow = execute_query($pdo, "SELECT id FROM rep_journal_orders WHERE order_id = ? AND rep_id = ? AND journal_id = ? LIMIT 1", [$orderId, $repId, $targetJournalId])->fetch(PDO::FETCH_ASSOC);
+                        if ($jRow) {
+                            execute_query($pdo,
+                                "UPDATE rep_journal_orders 
+                                 SET status = 'with_rep',
+                                     delivered_pieces = 0, delivered_value = 0,
+                                     returned_pieces = 0, returned_value = 0,
+                                     event_date = CURDATE(), event_time = CURTIME() 
+                                 WHERE id = ?",
+                                [intval($jRow['id'])]
+                            );
+                        } else {
+                            execute_query($pdo,
+                                "INSERT INTO rep_journal_orders (journal_id, rep_id, order_id, status, delivered_pieces, delivered_value, returned_pieces, returned_value, event_date, event_time) 
+                                 VALUES (?, ?, ?, 'with_rep', 0, 0, 0, 0, CURDATE(), CURTIME())",
+                                [$targetJournalId, $repId, $orderId]
+                            );
+                        }
                     }
                 }
 
@@ -12305,11 +12349,19 @@ switch ($module) {
                 }
                 $orderRow = $lockedOrderRow;
                 $repId = intval($input['rep_id'] ?? $orderRow['rep_id'] ?? 0);
-                if (in_array(strtolower((string)($orderRow['status'] ?? '')), ['returned', 'full_return'], true)) {
+                $lockedStatusLower = strtolower((string)($orderRow['status'] ?? ''));
+                if (in_array($lockedStatusLower, ['returned', 'full_return'], true)) {
                     $pdo->rollBack();
                     echo json_encode(['success' => true, 'duplicate_prevented' => true, 'returnedValue' => 0, 'returnedPieces' => 0, 'message' => 'تم تسجيل إرجاع هذا الأوردر بالفعل.']);
                     exit;
                 }
+                if (in_array($lockedStatusLower, ['delivered', 'cancelled'], true)) {
+                    $pdo->rollBack();
+                    http_response_code(409);
+                    echo json_encode(['success' => false, 'message' => "لا يمكن إرجاع أوردر حالته الحالية ({$lockedStatusLower}) للمخزن."]);
+                    exit;
+                }
+                assert_order_not_in_closed_journal($pdo, $orderId, $repId);
 
                 // 1. Get ALL current order items
                 $oiRows = execute_query($pdo,
@@ -12401,14 +12453,27 @@ switch ($module) {
                             }
                         }
 
-                        $journalRow = execute_query($pdo,
-                            "SELECT id, journal_id FROM rep_journal_orders WHERE rep_id = ? AND order_id = ? ORDER BY id DESC LIMIT 1",
-                            [$repId, $orderId]
-                        )->fetch(PDO::FETCH_ASSOC);
+                        $journalRow = null;
+                        if ($currentOpenJournalId > 0) {
+                            $journalRow = execute_query($pdo,
+                                "SELECT id, journal_id FROM rep_journal_orders WHERE rep_id = ? AND order_id = ? AND journal_id = ? LIMIT 1",
+                                [$repId, $orderId, $currentOpenJournalId]
+                            )->fetch(PDO::FETCH_ASSOC);
+                        }
+                        if (!$journalRow) {
+                            $journalRow = execute_query($pdo,
+                                "SELECT rjo.id, rjo.journal_id, COALESCE(rdj.is_closed, 0) AS is_closed
+                                 FROM rep_journal_orders rjo
+                                 LEFT JOIN rep_daily_journal rdj ON rdj.id = rjo.journal_id
+                                 WHERE rjo.rep_id = ? AND rjo.order_id = ?
+                                 ORDER BY rjo.id DESC LIMIT 1",
+                                [$repId, $orderId]
+                            )->fetch(PDO::FETCH_ASSOC);
+                        }
 
                         $targetJid = $currentOpenJournalId > 0 ? $currentOpenJournalId : intval($journalRow['journal_id'] ?? 0);
 
-                        if ($journalRow && intval($journalRow['id']) > 0) {
+                        if ($journalRow && intval($journalRow['id']) > 0 && intval($journalRow['is_closed'] ?? 0) === 0) {
                             execute_query($pdo,
                                 "UPDATE rep_journal_orders SET status = 'full_return', event_date = CURDATE(), event_time = CURTIME(),
                                  journal_id = COALESCE(NULLIF(?, 0), journal_id),
@@ -12422,7 +12487,13 @@ switch ($module) {
                             $jid = $targetJid;
                             execute_query($pdo,
                                 "INSERT INTO rep_journal_orders (journal_id, rep_id, order_id, status, event_date, event_time, returned_pieces, returned_value)
-                                 VALUES (?, ?, ?, 'full_return', CURDATE(), CURTIME(), ?, ?)",
+                                 VALUES (?, ?, ?, 'full_return', CURDATE(), CURTIME(), ?, ?)
+                                 ON DUPLICATE KEY UPDATE
+                                   status = 'full_return',
+                                   event_date = CURDATE(),
+                                   event_time = CURTIME(),
+                                   returned_pieces = COALESCE(returned_pieces, 0) + VALUES(returned_pieces),
+                                   returned_value  = COALESCE(returned_value, 0) + VALUES(returned_value)",
                                 [$jid > 0 ? $jid : null, $repId, $orderId, $totalReturnedPieces, $totalReturnedValue]
                             );
                         }
@@ -14720,8 +14791,15 @@ switch ($module) {
                     $assignment = confirmation_fetch_assignment_row($pdo, $orderId);
                 }
 
-                // If actively assigned to another representative, prevent overwriting
-                if ($assignment && intval($assignment['rep_id'] ?? 0) !== $repId && ($assignment['status'] ?? '') === 'assigned') {
+                $currentOrdStatus = strtolower(trim((string)($order['status'] ?? '')));
+                if (in_array($currentOrdStatus, ['with_rep', 'in_delivery', 'delivered', 'partial', 'partial_return', 'returned_with_rep'], true)) {
+                    http_response_code(409);
+                    echo json_encode(['success' => false, 'message' => 'لا يمكن تعديل حالة هذا الأوردر من شاشة التأكيد لأنه خرج بالفعل مع مندوب أو تم تسليمه.']);
+                    break;
+                }
+
+                // If assigned to another representative (active or decided), prevent silent hijacking
+                if ($assignment && intval($assignment['rep_id'] ?? 0) !== $repId && ($assignment['status'] ?? '') !== 'unassigned') {
                     http_response_code(409);
                     echo json_encode(['success' => false, 'message' => 'هذا الأوردر مسند إلى مندوب آخر: ' . ($assignment['rep_name'] ?? ('مندوب #' . intval($assignment['rep_id'] ?? 0)))]);
                     break;
@@ -14782,6 +14860,15 @@ switch ($module) {
                     $nextOrderStatus = 'no_answer';
                     $successMessage = 'تم تسجيل حالة لا يرد للأوردر.';
                 } elseif ($decision === 'assign') {
+                    $whIdForAssign = intval($assignment['warehouse_id'] ?? 0);
+                    if ($whIdForAssign > 0) {
+                        $recheckStock = confirmation_validate_stock_for_orders($pdo, $whIdForAssign, [$orderId]);
+                        if (!($recheckStock['success'] ?? false) || !empty($recheckStock['shortages'])) {
+                            http_response_code(409);
+                            echo json_encode(['success' => false, 'message' => 'المخزون غير كافٍ لإعادة تنشيط هذا الأوردر حالياً.', 'data' => ['shortages' => $recheckStock['shortages'] ?? []]]);
+                            break;
+                        }
+                    }
                     $nextAssignmentStatus = 'assigned';
                     $nextOrderStatus = 'pending';
                     $successMessage = 'تم إرجاع الأوردر إلى قيد التأكيد النشط.';
@@ -14993,6 +15080,20 @@ switch ($module) {
 
                 if ($restoredStatus === 'cancelled' || $restoredStatus === 'delivered' || $restoredStatus === 'with_rep' || $restoredStatus === '') {
                     $restoredStatus = 'pending';
+                }
+
+                $whIdForRestore = intval($assignment['warehouse_id'] ?? 0);
+                if ($whIdForRestore > 0) {
+                    $restoreStockCheck = confirmation_validate_stock_for_orders($pdo, $whIdForRestore, [$orderId]);
+                    if (!($restoreStockCheck['success'] ?? false) || !empty($restoreStockCheck['shortages'])) {
+                        http_response_code(409);
+                        echo json_encode([
+                            'success' => false,
+                            'message' => 'المخزون غير كافٍ لاسترجاع هذا الأوردر الملغي حالياً.',
+                            'data' => ['shortages' => $restoreStockCheck['shortages'] ?? []]
+                        ]);
+                        break;
+                    }
                 }
 
                 $pdo->beginTransaction();
@@ -15690,13 +15791,13 @@ switch ($module) {
 
                 if (empty($openRows)) {
                     $insertSql = "INSERT INTO rep_daily_journal (
-                        rep_id, employee, is_closed, closed_at, closed_by, 
+                        rep_id, journal_date, employee, is_closed, closed_at, closed_by, 
                         prev_balance, payment_action, payment_amount, balance_after_payment, closing_amount,
                         orders_delivered_count, pieces_delivered, delivered_value,
                         orders_returned_count, pieces_returned, returned_value,
                         orders_postponed_count, pieces_postponed, postponed_value,
                         created_at
-                    ) VALUES (?, ?, 1, NOW(), ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NOW())";
+                    ) VALUES (?, CURDATE(), ?, 1, NOW(), ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NOW())";
                     execute_query($pdo, $insertSql, [
                         $repId, $employeeInput ?: null, $userIdInput > 0 ? $userIdInput : null,
                         $prevBalance, $paymentAction, $paymentAmount, $balanceAfterPayment, $balanceAfterPayment,
@@ -15837,17 +15938,13 @@ switch ($module) {
                     [$repId]
                 )->fetch(PDO::FETCH_ASSOC);
                 if ($existingOpen) {
-                    if (empty($existingOpen['daily_code'])) {
-                        $existingOpen['daily_code'] = 'DLY-' . str_pad(intval($existingOpen['id']), 5, '0', STR_PAD_LEFT);
-                        try { execute_query($pdo, "UPDATE rep_daily_journal SET daily_code = ? WHERE id = ?", [$existingOpen['daily_code'], intval($existingOpen['id'])]); } catch (Exception $ex) {}
-                    }
-                    if (empty($existingOpen['employee']) && !empty($employeeInput)) {
-                        $existingOpen['employee'] = $employeeInput;
-                        try { execute_query($pdo, "UPDATE rep_daily_journal SET employee = ? WHERE id = ?", [$employeeInput, intval($existingOpen['id'])]); } catch (Exception $ex) {}
-                    }
-                    $existingOpen['is_closed'] = intval($existingOpen['is_closed'] ?? 0);
-                    $existingOpen['status'] = $existingOpen['is_closed'] ? 'closed' : 'open';
-                    echo json_encode(['success' => true, 'data' => $existingOpen]);
+                    $openCode = !empty($existingOpen['daily_code']) ? $existingOpen['daily_code'] : ('DLY-' . str_pad(intval($existingOpen['id']), 5, '0', STR_PAD_LEFT));
+                    $openDate = $existingOpen['journal_date'] ?? '';
+                    http_response_code(400);
+                    echo json_encode([
+                        'success' => false,
+                        'message' => "لا يمكن بدء يومية جديدة لأن هذا المندوب لديه يومية مفتوحة بالفعل (كود: {$openCode}" . ($openDate ? " بتاريخ {$openDate}" : "") . "). يرجى إغلاقها أولاً."
+                    ]);
                     break;
                 }
 
@@ -16057,7 +16154,7 @@ switch ($module) {
             if ($idempotencyToken !== '') {
                 $dupSettle = execute_query($pdo,
                     "SELECT id FROM transactions 
-                     WHERE JSON_UNQUOTE(JSON_EXTRACT(details, '$.idempotency_token')) = ? LIMIT 1",
+                     WHERE JSON_VALID(details) AND JSON_UNQUOTE(JSON_EXTRACT(details, '$.idempotency_token')) = ? LIMIT 1",
                     [$idempotencyToken]
                 )->fetch(PDO::FETCH_ASSOC);
                 if ($dupSettle) {
@@ -16072,7 +16169,7 @@ switch ($module) {
                  WHERE related_to_id = ? 
                    AND type IN ('rep_payment_in', 'rep_settlement', 'payment_in')
                    AND transaction_date >= NOW() - INTERVAL 8 SECOND
-                   AND JSON_UNQUOTE(JSON_EXTRACT(details, '$.action')) = 'settleDaily'
+                   AND JSON_VALID(details) AND JSON_UNQUOTE(JSON_EXTRACT(details, '$.action')) = 'settleDaily'
                  LIMIT 1",
                 [$repId]
             )->fetch(PDO::FETCH_ASSOC);
@@ -16136,6 +16233,7 @@ switch ($module) {
                             'treasury_id' => $tId,
                             'paidAmount' => abs($pAmt),
                             'payment_type' => $payment['type'] ?? 'general',
+                            'idempotency_token' => $idempotencyToken !== '' ? $idempotencyToken : null,
                             'model' => 'consignment',
                             'created_by' => $actingUser['id'],
                             'created_by_name' => $actingUser['name'],
@@ -18335,11 +18433,8 @@ switch ($module) {
             $idempotencyToken = trim((string)($input['idempotency_token'] ?? $input['client_request_id'] ?? ''));
             if ($idempotencyToken !== '') {
                 $dupDaily = execute_query($pdo,
-                    "SELECT id FROM rep_daily_journal 
-                     WHERE idempotency_token = ?
-                        OR JSON_UNQUOTE(JSON_EXTRACT(orders_json, '$.idempotency_token')) = ?
-                     LIMIT 1",
-                    [$idempotencyToken, $idempotencyToken]
+                    "SELECT id FROM rep_daily_journal WHERE idempotency_token = ? LIMIT 1",
+                    [$idempotencyToken]
                 )->fetch(PDO::FETCH_ASSOC);
                 if ($dupDaily) {
                     echo json_encode(['success' => true, 'duplicate_prevented' => true, 'message' => 'تم إتمام اليومية بنجاح مسبقاً (تم منع التكرار).']);
@@ -18347,16 +18442,20 @@ switch ($module) {
                 }
             }
 
-            // Rapid duplicate check: if a daily completion for this rep was created within the last 6 seconds
+            // Strict block: do not allow starting/completing a new daily if the rep already has an open daily journal (even from the same day)
             if ($repId > 0) {
-                $recentDaily = execute_query($pdo,
-                    "SELECT id FROM rep_daily_journal 
-                     WHERE rep_id = ? AND created_at >= NOW() - INTERVAL 6 SECOND
-                     ORDER BY id DESC LIMIT 1",
+                $existingOpenDaily = execute_query($pdo,
+                    "SELECT id, daily_code, journal_date FROM rep_daily_journal WHERE rep_id = ? AND is_closed = 0 ORDER BY id DESC LIMIT 1",
                     [$repId]
                 )->fetch(PDO::FETCH_ASSOC);
-                if ($recentDaily) {
-                    echo json_encode(['success' => true, 'duplicate_prevented' => true, 'message' => 'تم إتمام اليومية بنجاح مسبقاً (تم منع التكرار).']);
+                if ($existingOpenDaily) {
+                    $openCode = !empty($existingOpenDaily['daily_code']) ? $existingOpenDaily['daily_code'] : ('DLY-' . str_pad(intval($existingOpenDaily['id']), 5, '0', STR_PAD_LEFT));
+                    $openDate = $existingOpenDaily['journal_date'] ?? '';
+                    http_response_code(400);
+                    echo json_encode([
+                        'success' => false,
+                        'message' => "لا يمكن بدء أو إتمام يومية جديدة لأن هذا المندوب لديه يومية مفتوحة بالفعل (كود: {$openCode}" . ($openDate ? " بتاريخ {$openDate}" : "") . "). يرجى إغلاقها أولاً."
+                    ]);
                     break;
                 }
             }
@@ -18378,6 +18477,15 @@ switch ($module) {
                 if ($conflictRows) {
                     http_response_code(400);
                     echo json_encode(['success' => false, 'message' => "الأوردر رقم #{$conflictRows['order_id']} مسجل حالياً مع مندوب آخر ({$conflictRows['rep_name']}) في يومية مفتوحة."]);
+                    break;
+                }
+
+                $alreadyInCustodyOrDelivered = execute_query($pdo,
+                    "SELECT id, status FROM orders WHERE id IN ($inOids) AND status IN ('with_rep', 'in_delivery', 'delivered', 'partial', 'partial_return', 'returned_with_rep') LIMIT 1"
+                )->fetch(PDO::FETCH_ASSOC);
+                if ($alreadyInCustodyOrDelivered) {
+                    http_response_code(400);
+                    echo json_encode(['success' => false, 'message' => "الأوردر رقم #{$alreadyInCustodyOrDelivered['id']} حالته بالفعل ({$alreadyInCustodyOrDelivered['status']}) ولا يمكن إعادة تسليمه في يومية جديدة."]);
                     break;
                 }
             }
@@ -18446,15 +18554,17 @@ switch ($module) {
             }
 
             // Consignment model: upfront payment is always Rep -> Company.
-            if ($paymentAdjustment > 0 && $treasuryId <= 0) {
+            $hasSplitInput = !empty($input['splitPayments']) && is_array($input['splitPayments']);
+            if (abs($paymentAdjustment) > 0 && $treasuryId <= 0 && !$hasSplitInput) {
                 http_response_code(400);
-                echo json_encode(['success' => false, 'message' => 'Treasury is required when paymentAdjustment > 0.']);
+                echo json_encode(['success' => false, 'message' => 'Treasury is required when paymentAdjustment is non-zero.']);
                 break;
             }
 
-            // ── DDL guards: ensure rep_daily_journal exists with all required columns ──
+            // ── DDL guards: ensure rep_daily_journal and rep_journal_orders exist with all required columns ──
             // Must run OUTSIDE the transaction (MySQL DDL causes implicit commit).
             ensure_rep_daily_journal_table($pdo);
+            ensure_rep_journal_orders_table($pdo);
 
             $maxRetries = 5;
             $retryCount = 0;
@@ -18485,9 +18595,15 @@ switch ($module) {
                     $currentBalanceSnapshot = floatval(execute_query($pdo, 'SELECT COALESCE(SUM(amount),0) as bal FROM transactions WHERE related_to_type = ? AND related_to_id = ?', [$repRel, $repId])->fetchColumn() ?? 0);
 
                     $openJournalRow = execute_query($pdo,
-                        "SELECT * FROM rep_daily_journal WHERE rep_id = ? AND is_closed = 0 ORDER BY id DESC LIMIT 1",
+                        "SELECT id, daily_code, journal_date FROM rep_daily_journal WHERE rep_id = ? AND is_closed = 0 ORDER BY id DESC LIMIT 1 FOR UPDATE",
                         [$repId]
                     )->fetch(PDO::FETCH_ASSOC) ?: null;
+
+                    if ($openJournalRow) {
+                        $openCode = !empty($openJournalRow['daily_code']) ? $openJournalRow['daily_code'] : ('DLY-' . str_pad(intval($openJournalRow['id']), 5, '0', STR_PAD_LEFT));
+                        $openDate = $openJournalRow['journal_date'] ?? '';
+                        throw new Exception("لا يمكن بدء أو إتمام يومية جديدة لأن هذا المندوب لديه يومية مفتوحة بالفعل (كود: {$openCode}" . ($openDate ? " بتاريخ {$openDate}" : "") . "). يرجى إغلاقها أولاً.");
+                    }
 
                     $oldIds = [];
                     $existingOrdersList = [];
@@ -18634,9 +18750,13 @@ switch ($module) {
                         // Aggregate quantities per product to acquire stock locks in sorted numerical order
                         $productSummary = [];
                         foreach ($items as $it) {
-                            $pid = intval($it['product_id']);
+                            $rawPid = intval($it['product_id']);
                             $qty = intval($it['quantity']);
-                            if ($pid <= 0 || $qty <= 0) continue;
+                            if ($rawPid <= 0 || $qty <= 0) continue;
+                            $pid = function_exists('confirmation_resolve_order_variant')
+                                ? confirmation_resolve_order_variant($pdo, $rawPid, $warehouseId)
+                                : $rawPid;
+                            if ($pid <= 0) continue;
                             if (!isset($productSummary[$pid])) {
                                 $productSummary[$pid] = ['total_qty' => 0, 'order_items' => []];
                             }
@@ -18870,43 +18990,40 @@ switch ($module) {
                         foreach ($orders as $oid) {
                             try { log_order_history($pdo, intval($oid), $withRepAllowed, 'rep_assign', 'daily_assignment', $repId); } catch (Exception $ex) {}
                         }
+
+                        // Release any active confirmation reservation for dispatched orders
+                        if (table_exists($pdo, 'order_confirmation_assignments')) {
+                            $ocaDispatched = pick_allowed_enum($pdo, 'order_confirmation_assignments', 'status', 'dispatched', ['confirmed', 'closed']);
+                            execute_query($pdo, "UPDATE order_confirmation_assignments SET status = ?, updated_at = NOW() WHERE order_id IN ($inIds) AND status IN ('assigned', 'confirmed')", [$ocaDispatched]);
+                        }
                     }
+
+                    // ── Insert/update rep_journal_orders atomically inside the same transaction ──
+                    $jNow     = date('Y-m-d');
+                    $jNowTime = date('H:i:s');
+                    $jEmployee = $employeeName !== '' ? $employeeName : ($_SESSION['user']['name'] ?? null);
+                    $allOrderIdsToSync = array_unique(array_filter(array_merge(
+                        array_map('intval', $orders ?? []),
+                        array_map('intval', $oldIds ?? [])
+                    )));
+                    foreach ($allOrderIdsToSync as $jOid) {
+                        $jOid = intval($jOid);
+                        if ($jOid <= 0) continue;
+                        execute_query($pdo,
+                            "INSERT INTO rep_journal_orders (journal_id, rep_id, order_id, status, returned_pieces, returned_value, delivered_pieces, delivered_value, event_date, event_time, employee)
+                             VALUES (?, ?, ?, 'with_rep', 0, 0, 0, 0, ?, ?, ?)
+                             ON DUPLICATE KEY UPDATE
+                               journal_id = VALUES(journal_id),
+                               event_date = VALUES(event_date),
+                               event_time = VALUES(event_time),
+                               employee   = VALUES(employee)",
+                            [$journalId, $repId, $jOid, $jNow, $jNowTime, $jEmployee]
+                        );
+                    }
+                    sync_rep_custody_orders_to_open_journal($pdo, $repId, $journalId);
 
                     $pdo->commit();
                     $completedSuccessfully = true;
-
-                    // ── Insert/update rep_journal_orders so SalesDailyClose can query from this table ──
-                    try {
-                        ensure_rep_journal_orders_table($pdo);
-                        $jNow     = date('Y-m-d');
-                        $jNowTime = date('H:i:s');
-                        $jEmployee = $_SESSION['user']['name'] ?? null;
-                        $allOrderIdsToSync = array_unique(array_filter(array_merge(
-                            array_map('intval', $orders ?? []),
-                            array_map('intval', $oldIds ?? [])
-                        )));
-                        foreach ($allOrderIdsToSync as $jOid) {
-                            $jOid = intval($jOid);
-                            if ($jOid <= 0) continue;
-                            $pdo->prepare(
-                                "INSERT INTO rep_journal_orders (journal_id, rep_id, order_id, status, returned_pieces, returned_value, delivered_pieces, delivered_value, event_date, event_time, employee)
-                                 VALUES (?, ?, ?, 'with_rep', 0, 0, 0, 0, ?, ?, ?)
-                                 ON DUPLICATE KEY UPDATE
-                                   journal_id = VALUES(journal_id),
-                                   status     = 'with_rep',
-                                   returned_pieces = 0,
-                                   returned_value  = 0,
-                                   delivered_pieces = 0,
-                                   delivered_value  = 0,
-                                   event_date = VALUES(event_date),
-                                   event_time = VALUES(event_time),
-                                   employee   = VALUES(employee)"
-                            )->execute([$journalId, $repId, $jOid, $jNow, $jNowTime, $jEmployee]);
-                        }
-                        try { sync_rep_custody_orders_to_open_journal($pdo, $repId, $journalId); } catch (Exception $exS) {}
-                    } catch (Exception $jEx) {
-                        error_log('rep_journal_orders insert failed (non-critical): ' . $jEx->getMessage());
-                    }
 
                     audit_log($pdo, 'sales', 'complete_daily', $repId, json_encode(['orders' => $orders, 'total' => $totalAmount]));
 

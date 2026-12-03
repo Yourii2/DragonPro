@@ -1194,8 +1194,11 @@ const SalesDaily: React.FC = () => {
             return;
           }
         }
-      } catch (e) {
+      } catch (e: any) {
         console.debug('Stock check failed', e);
+        Swal.fire('خطأ', e?.message || 'تعذر التحقق من المخزون. حاول مرة أخرى.', 'error');
+        setBarcodeInput('');
+        return;
       }
       // --- نهاية الجزء العبقري ---
 
@@ -1784,6 +1787,7 @@ const SalesDaily: React.FC = () => {
     setElectronicTreasuryId('');
     setSelectedTreasuryId('');
     setSelectedWarehouseId('');
+    setPaymentMethod('cash');
     setOpenDailyInfo(null);
     setEmployee('');
     setPage('');
@@ -1797,6 +1801,11 @@ const SalesDaily: React.FC = () => {
       const assigneeId = isShippingMode ? selectedShippingCompanyId : selectedRepId;
       if (!assigneeId) {
         Swal.fire(isShippingMode ? 'اختر شركة الشحن' : 'اختر المندوب', 'الرجاء اختيار جهة قبل إتمام اليومية', 'error');
+        return;
+      }
+
+      if (!isShippingMode && openDailyInfo) {
+        await Swal.fire('يومية مفتوحة', `لا يمكن بدء أو إتمام يومية جديدة لأن هذا المندوب لديه يومية مفتوحة بالفعل (${openDailyInfo.daily_code || '#' + openDailyInfo.journal_id}). يرجى إغلاقها أولاً.`, 'warning');
         return;
       }
 
@@ -1956,6 +1965,11 @@ const SalesDaily: React.FC = () => {
       const assigneeId = isShippingMode ? selectedShippingCompanyId : selectedRepId;
       if (!assigneeId) return;
 
+      if (!isShippingMode && openDailyInfo) {
+        await Swal.fire('يومية مفتوحة', `لا يمكن بدء أو إتمام يومية جديدة لأن هذا المندوب لديه يومية مفتوحة بالفعل (${openDailyInfo.daily_code || '#' + openDailyInfo.journal_id}). يرجى إغلاقها أولاً.`, 'warning');
+        return;
+      }
+
       if (isShippingMode) {
         const ordersToAssign = todayOrdersUnique;
         if (!ordersToAssign || ordersToAssign.length === 0) return;
@@ -1984,8 +1998,14 @@ const SalesDaily: React.FC = () => {
       }
 
       const ordersToAssign = todayOrdersUnique;
-      if (!ordersToAssign || ordersToAssign.length === 0) return;
-      if (!isSplitPayment && Math.abs(paymentAdjustment) > 0 && !selectedTreasuryId) return;
+      if (!ordersToAssign || ordersToAssign.length === 0) {
+        await Swal.fire('اختر اوردرات', 'الرجاء اختيار اوردرات لليومية قبل الإتمام.', 'warning');
+        return;
+      }
+      if (!isSplitPayment && Math.abs(paymentAdjustment) > 0 && !selectedTreasuryId) {
+        await Swal.fire('اختر الخزينة', 'هناك مبلغ مدفوع الآن ويجب اختيار الخزينة الخاصة به.', 'warning');
+        return;
+      }
 
       const completeStockCheck = await checkCumulativeStockForOrderIds(ordersToAssign.map((o: any) => Number(o.id)));
       if (!completeStockCheck.ok) {
@@ -2532,7 +2552,7 @@ const SalesDaily: React.FC = () => {
                     assigneeName,
                     repId: selectedRep?.id || null,
                     warehouseId: selectedWarehouse?.id || null,
-                    createdBy: userDefaults?.id || null,
+                    createdBy: userDefaults?.user_id || userDefaults?.id || null,
                     createdByName: employee || userDefaults?.name || userDefaults?.username || ''
                   });
                 }

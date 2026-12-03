@@ -569,6 +569,13 @@ const SalesDailyClose: React.FC = () => {
 
   // --- Load Rep Data ---
   const loadRepData = async (repId: string) => {
+    setIsSplitPayment(false);
+    setCashPaidAmount(0);
+    setElectronicPaidAmount(0);
+    setSettlementDirection('collect');
+    setRepTxAmount(0);
+    setRepTxReason('');
+
     if (!repId) {
       setActiveOrders([]); setDeferredOrders([]); setDeliveredOrders([]); setReturnedOrders([]);
       setOpenDailyInfo(null); setSelectedOrderIds([]); setRepBalance(0); setPaidAmount(0);
@@ -1053,14 +1060,36 @@ const SalesDailyClose: React.FC = () => {
 
     try {
       setLoading(true);
-      const orderIds = validOrders.map(o => Number(getRealOrderId(o))).filter(id => id > 0);
-      const req = await fetch(`${API_BASE_PATH}/api.php?module=sales&action=undoDailyCloseOrder`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ rep_id: selectedRepId, order_ids: orderIds, undo_type: undoType })
-      });
-      const data = await req.json();
-      if (!data.success) throw new Error(data.message || 'خطأ في استرجاع الأوردرات');
+      const isActivePartialOrder = (o: any) => {
+        const st = String(o?.status || o?.order_status || o?.journal_status || '').toLowerCase();
+        return st === 'partial' || st === 'partial_return' || st === 'returned_with_rep';
+      };
+
+      const partialOrdersToUndo = validOrders.filter(isActivePartialOrder);
+      const regularOrdersToUndo = validOrders.filter(o => !isActivePartialOrder(o));
+
+      if (regularOrdersToUndo.length > 0) {
+        const orderIds = regularOrdersToUndo.map(o => Number(getRealOrderId(o))).filter(id => id > 0);
+        const req = await fetch(`${API_BASE_PATH}/api.php?module=sales&action=undoDailyCloseOrder`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ rep_id: selectedRepId, order_ids: orderIds, undo_type: undoType })
+        });
+        const data = await req.json();
+        if (!data.success) throw new Error(data.message || 'خطأ في استرجاع الأوردرات');
+      }
+
+      for (const pOrd of partialOrdersToUndo) {
+        const pOid = Number(getRealOrderId(pOrd));
+        if (pOid <= 0) continue;
+        const pReq = await fetch(`${API_BASE_PATH}/api.php?module=sales&action=undoPartialOrder`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ rep_id: selectedRepId, order_id: pOid })
+        });
+        const pData = await pReq.json();
+        if (!pData.success) throw new Error(pData.message || `خطأ في استرجاع الأوردر الجزئي #${pOid}`);
+      }
 
       Swal.fire('نجاح', `تم استرجاع جميع الأوردرات (${count}) لعهدة المندوب بنجاح.`, 'success');
       if (selectedRepId) {
@@ -1412,36 +1441,50 @@ const SalesDailyClose: React.FC = () => {
         settleSuccess = j?.success;
         if (!settleSuccess) Swal.fire('فشل العملية', j?.message || 'تعذر التقفيل المالي.', 'error');
       } else {
-        const txPayload = {
-          type: 'rep_payment_out',
-          related_to_type: 'rep',
-          related_to_id: Number(selectedRepId),
-          journal_id: openDailyInfo ? Number(openDailyInfo.id) : 0,
-          amount: amount,
-          treasuryId: Number(selectedTreasuryId || cashTreasuryId),
-          direction: 'out',
-          created_by: currentUserId,
-          employee: currentEmpName,
-          title: 'دفع الى المندوب فى اغلاق اليوميه',
-          notes: 'دفع الى المندوب فى اغلاق اليوميه',
-          details: {
-            context: 'close_daily',
-            action: 'settleDaily',
+        const payLegs = isSplitPayment
+          ? [
+              ...(toNum(cashPaidAmount) > 0 && cashTreasuryId ? [{ treasuryId: Number(cashTreasuryId), amount: toNum(cashPaidAmount), suffix: 'cash' }] : []),
+              ...(toNum(electronicPaidAmount) > 0 && electronicTreasuryId ? [{ treasuryId: Number(electronicTreasuryId), amount: toNum(electronicPaidAmount), suffix: 'elec' }] : [])
+            ]
+          : [{ treasuryId: Number(selectedTreasuryId || cashTreasuryId), amount: amount, suffix: 'single' }];
+
+        settleSuccess = true;
+        for (const leg of payLegs) {
+          const legToken = `${idempotencyToken}_${leg.suffix}`;
+          const txPayload = {
+            type: 'rep_payment_out',
+            related_to_type: 'rep',
+            related_to_id: Number(selectedRepId),
+            journal_id: openDailyInfo ? Number(openDailyInfo.id) : 0,
+            amount: leg.amount,
+            treasuryId: leg.treasuryId,
+            direction: 'out',
+            created_by: currentUserId,
+            employee: currentEmpName,
             title: 'دفع الى المندوب فى اغلاق اليوميه',
             notes: 'دفع الى المندوب فى اغلاق اليوميه',
-            reason: 'دفع الى المندوب فى اغلاق اليوميه',
-            rep_id: Number(selectedRepId),
-            created_by: currentUserId,
-            created_by_name: currentEmpName,
-            employee_name: currentEmpName,
-            idempotency_token: idempotencyToken
-          },
-          idempotency_token: idempotencyToken
-        };
-        const r2 = await fetch(`${API_BASE_PATH}/api.php?module=transactions&action=create`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(txPayload) });
-        const j2 = await r2.json();
-        settleSuccess = j2?.success;
-        if (!settleSuccess) Swal.fire('فشل العملية', j2?.message || 'تعذر تسجيل عملية الدفع.', 'error');
+            details: {
+              context: 'close_daily',
+              action: 'settleDaily',
+              title: 'دفع الى المندوب فى اغلاق اليوميه',
+              notes: 'دفع الى المندوب فى اغلاق اليوميه',
+              reason: 'دفع الى المندوب فى اغلاق اليوميه',
+              rep_id: Number(selectedRepId),
+              created_by: currentUserId,
+              created_by_name: currentEmpName,
+              employee_name: currentEmpName,
+              idempotency_token: legToken
+            },
+            idempotency_token: legToken
+          };
+          const r2 = await fetch(`${API_BASE_PATH}/api.php?module=transactions&action=create`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(txPayload) });
+          const j2 = await r2.json();
+          if (!j2?.success) {
+            settleSuccess = false;
+            Swal.fire('فشل العملية', j2?.message || 'تعذر تسجيل عملية الدفع.', 'error');
+            break;
+          }
+        }
       }
 
       if (settleSuccess) {

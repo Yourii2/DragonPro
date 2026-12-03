@@ -790,8 +790,8 @@ const SalesUpdateStatus: React.FC = () => {
     return Number(exchangeOldItem.exchangeQty || 0) * exchangeNewUnitPrice;
   }, [exchangeOldItem, selectedNewVariant, exchangeNewUnitPrice]);
 
-  const exchangeDeliveredTotal = exchangeOldTotal;
-  const exchangeReturnedTotal = exchangeNewTotal;
+  const exchangeDeliveredTotal = exchangeNewTotal;
+  const exchangeReturnedTotal = exchangeOldTotal;
 
   const exchangePriceDiff = useMemo(() => {
     return exchangeDeliveredTotal - exchangeReturnedTotal;
@@ -1840,8 +1840,9 @@ const SalesUpdateStatus: React.FC = () => {
                                 <div className="text-xs text-slate-500">معرّف السطر: {ri.lineId} — معرّف المنتج: {ri.productId}</div>
                               </div>
                               <div className="w-28 flex items-center gap-2">
-                                <input type="number" min={1} value={ri.quantity} onChange={e => {
-                                  const v = Math.max(1, Number(e.target.value || 0));
+                                <input type="number" min={1} max={ri.qtyOriginal || undefined} value={ri.quantity} onChange={e => {
+                                  const maxQ = ri.qtyOriginal ? Number(ri.qtyOriginal) : Infinity;
+                                  const v = Math.min(maxQ, Math.max(1, Number(e.target.value || 0)));
                                   setReturnItems(prev => prev.map((x, idx) => idx === i ? { ...x, quantity: v } : x));
                                 }} className="w-16 border rounded p-1 text-center" />
                                 <button onClick={() => setReturnItems(prev => prev.filter((_, idx) => idx !== i))} className="px-2 py-1 text-xs bg-red-100 text-red-600 rounded">حذف</button>
