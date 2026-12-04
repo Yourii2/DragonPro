@@ -21257,24 +21257,27 @@ switch ($module) {
                     ) latest ON rjo1.order_id = latest.order_id AND rjo1.id = latest.max_id
                 ) rjo ON rjo.order_id = o.id";
 
+                $effStatus = "LOWER(TRIM(COALESCE(rjo.status, o.status)))";
+                $ordStatus = "LOWER(TRIM(o.status))";
+                $retPiecesExpr = "CASE WHEN COALESCE(rjo.returned_pieces, 0) > 0 THEN rjo.returned_pieces WHEN COALESCE(o_tot.tot_qty, 0) > 0 THEN 1 ELSE 0 END";
+                $delPiecesExpr = "GREATEST(0.0, COALESCE(o_tot.tot_qty, 0) - ({$retPiecesExpr}))";
+
                 $deliveredQtyExpr = "
                     CASE
-                        WHEN (rjo.status IN ('partial', 'partial_return') OR o.status IN ('partial', 'partial_return')) AND COALESCE(rjo.returned_pieces, 0) > 0 AND COALESCE(o_tot.tot_qty, 0) > 0
-                        THEN GREATEST(0.0, oi.quantity * (1.0 - (LEAST(rjo.returned_pieces, o_tot.tot_qty) / o_tot.tot_qty)))
-                        WHEN (rjo.status IN ('partial', 'partial_return') OR o.status IN ('partial', 'partial_return')) AND COALESCE(rjo.returned_pieces, 0) = 0 AND COALESCE(o_tot.tot_qty, 0) > 0
-                        THEN GREATEST(0.0, oi.quantity * (1.0 - (1.0 / o_tot.tot_qty)))
-                        WHEN rjo.status IN ('delivered', 'partial') OR o.status IN ('delivered', 'partial')
+                        WHEN {$effStatus} IN ('partial', 'partial_return') AND COALESCE(o_tot.tot_qty, 0) > 0
+                        THEN oi.quantity * (({$delPiecesExpr}) / o_tot.tot_qty)
+                        WHEN {$effStatus} = 'delivered' OR ({$effStatus} = 'with_rep' AND {$ordStatus} = 'delivered')
                         THEN oi.quantity
                         ELSE 0
                     END
                 ";
                 $returnedQtyExpr = "
                     CASE
-                        WHEN (rjo.status IN ('partial', 'partial_return') OR o.status IN ('partial', 'partial_return')) AND COALESCE(rjo.returned_pieces, 0) > 0 AND COALESCE(o_tot.tot_qty, 0) > 0
-                        THEN LEAST(oi.quantity, oi.quantity * (LEAST(rjo.returned_pieces, o_tot.tot_qty) / o_tot.tot_qty))
-                        WHEN (rjo.status IN ('partial', 'partial_return') OR o.status IN ('partial', 'partial_return')) AND COALESCE(rjo.returned_pieces, 0) = 0 AND COALESCE(o_tot.tot_qty, 0) > 0
-                        THEN LEAST(oi.quantity, oi.quantity * (1.0 / o_tot.tot_qty))
-                        WHEN rjo.status IN ('returned', 'full_return', 'partial_return') OR o.status IN ('returned', 'full_return', 'partial_return')
+                        WHEN {$effStatus} IN ('partial', 'partial_return') AND COALESCE(o_tot.tot_qty, 0) > 0
+                        THEN oi.quantity * (({$retPiecesExpr}) / o_tot.tot_qty)
+                        WHEN {$effStatus} = 'delivered' OR ({$effStatus} = 'with_rep' AND {$ordStatus} = 'delivered')
+                        THEN 0
+                        WHEN {$effStatus} IN ('returned', 'full_return') OR ({$effStatus} = 'with_rep' AND {$ordStatus} IN ('returned', 'full_return'))
                         THEN oi.quantity
                         ELSE 0
                     END

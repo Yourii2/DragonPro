@@ -89,7 +89,7 @@ const ProductDeliveryTable: React.FC<{ startDate: string; endDate: string }> = (
   });
 
   // Totals
-  const totals = rows.reduce(
+  const rawTotals = rows.reduce(
     (acc, r) => ({
       total_qty:        acc.total_qty        + r.total_qty,
       delivered_qty:    acc.delivered_qty    + r.delivered_qty,
@@ -99,6 +99,13 @@ const ProductDeliveryTable: React.FC<{ startDate: string; endDate: string }> = (
     }),
     { total_qty: 0, delivered_qty: 0, delivered_amount: 0, returned_qty: 0, returned_amount: 0 }
   );
+  const totals = {
+    total_qty:        Math.round(rawTotals.total_qty * 100) / 100,
+    delivered_qty:    Math.round(rawTotals.delivered_qty * 100) / 100,
+    delivered_amount: Math.round(rawTotals.delivered_amount * 100) / 100,
+    returned_qty:     Math.round(rawTotals.returned_qty * 100) / 100,
+    returned_amount:  Math.round(rawTotals.returned_amount * 100) / 100,
+  };
 
   const formatPct = (num: number, den: number) => {
     if (den <= 0) return '0%';
