@@ -91,10 +91,17 @@ const NewPeriodSummaryReport: React.FC = () => {
     return num.toLocaleString('en-US', { minimumFractionDigits: 0, maximumFractionDigits: 2 });
   };
 
-  // Helper to change date by offset (+1 or -1 days)
+  const fmtSignedCurrency = (val: any) => {
+    const num = Number(val || 0);
+    if (Math.abs(num) < 0.005) return '0';
+    const absText = Math.abs(num).toLocaleString('en-US', { minimumFractionDigits: 0, maximumFractionDigits: 2 });
+    return `${absText} ${num > 0 ? 'له' : 'عليه'}`;
+  };
+
+  // Helper to change date by offset (+1 or -1 days) in local calendar without UTC shift
   const shiftDay = (days: number) => {
-    const d = new Date(selectedDate);
-    d.setDate(d.getDate() + days);
+    const [sy, sm, sd] = selectedDate.split('-').map(Number);
+    const d = new Date(sy, (sm || 1) - 1, (sd || 1) + days);
     const y = d.getFullYear();
     const m = String(d.getMonth() + 1).padStart(2, '0');
     const day = String(d.getDate()).padStart(2, '0');
@@ -143,7 +150,7 @@ const NewPeriodSummaryReport: React.FC = () => {
       workbook.creator = 'DragonPro ERP';
       workbook.created = new Date();
 
-      const ws = workbook.addWorksheet('ملخص اليومية', {
+      const ws = workbook.addWorksheet('تقرير اليوميات', {
         views: [{ rightToLeft: true }]
       });
 
@@ -228,7 +235,7 @@ const NewPeriodSummaryReport: React.FC = () => {
       ws.mergeCells('A1:AE1');
       const r1 = ws.getRow(1);
       r1.height = 30;
-      r1.getCell(1).value = `تقرير ملخص اليومية (${selectedDate})`;
+      r1.getCell(1).value = `تقرير اليوميات (${selectedDate})`;
       setCellStyle(r1.getCell(1), C_MAIN_TITLE, 'FF000000', true, 12);
 
       // Row 2: Top Group Headers
@@ -537,7 +544,7 @@ const NewPeriodSummaryReport: React.FC = () => {
                 <Table size={18} />
               </span>
               <h2 className="text-xl font-black text-slate-900 dark:text-white tracking-tight">
-                تقرير ملخص اليومية
+                تقرير اليوميات
               </h2>
               <span className="text-[10px] font-black px-2.5 py-0.5 rounded-full bg-rose-50 dark:bg-rose-950/50 text-rose-600 dark:text-rose-400 border border-rose-200 dark:border-rose-800">
                 مطابق للإكسيل 100%
@@ -738,7 +745,7 @@ const NewPeriodSummaryReport: React.FC = () => {
               {/* Row 1: Main Title Spanning All Columns */}
               <tr className="bg-[#A6A6A6] text-black font-black border border-black">
                 <th colSpan={33} className="py-2.5 px-4 text-sm tracking-wide">
-                  تقرير ملخص اليومية {viewMode === 'rep_summary' ? '(ملخص مجمع للمناديب)' : '(تفصيلي بجلسات اليوميات)'} — ليوم {selectedDate}
+                  تقرير اليوميات {viewMode === 'rep_summary' ? '(ملخص مجمع للمناديب)' : '(تفصيلي بجلسات اليوميات)'} — ليوم {selectedDate}
                 </th>
               </tr>
 
@@ -937,7 +944,7 @@ const NewPeriodSummaryReport: React.FC = () => {
 
                     {/* 31: الرصيد الختامي */}
                     <td className="border border-black py-1.5 px-3 bg-emerald-100 dark:bg-emerald-900/50 font-black text-sm text-emerald-950 dark:text-white">
-                      {fmtCurrency(r.final_closing_balance)}
+                      {fmtSignedCurrency(r.final_closing_balance)}
                     </td>
                   </tr>
                 ))

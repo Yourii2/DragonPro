@@ -9482,7 +9482,7 @@ switch ($module) {
             $prevEnd = $prevEndObj->format('Y-m-d');
 
             // Closed daily journals only - realized sales and accounting (based on closing date)
-            $statusIn = "'delivered','partial'";
+            $statusIn = "'delivered','partial','partial_return'";
 
             $baseWhere = "
                 (
@@ -9517,9 +9517,11 @@ switch ($module) {
                 SELECT rjo1.*
                 FROM rep_journal_orders rjo1
                 JOIN (
-                    SELECT order_id, MAX(id) AS max_id
-                    FROM rep_journal_orders
-                    GROUP BY order_id
+                    SELECT rjo_sub.order_id, MAX(rjo_sub.id) AS max_id
+                    FROM rep_journal_orders rjo_sub
+                    JOIN rep_daily_journal rdj_sub ON rdj_sub.id = rjo_sub.journal_id
+                    WHERE rdj_sub.is_closed = 1
+                    GROUP BY rjo_sub.order_id
                 ) rjo_latest ON rjo1.id = rjo_latest.max_id
             ) rjo ON rjo.order_id = o.id";
 
@@ -9700,13 +9702,18 @@ switch ($module) {
                     $isDelivered = in_array($ost, ['delivered']) || in_array($rst, ['delivered']);
 
                     if ($isPartial) {
+                        $netRetP = $retP > 0 ? $retP : ($delP > 0 ? 1 : 0);
+                        $netDelP = max(0, $delP - $netRetP);
+                        $netRetV = $retV > 0 ? $retV : ($delP > 0 ? ($delV * ($netRetP / $delP)) : 0.0);
+                        $netDelV = max(0.0, $delV - $netRetV);
+
                         $deliveryPerformance['partial_delivery']['count']++;
-                        $deliveryPerformance['partial_delivery']['pieces'] += $delP;
-                        $deliveryPerformance['partial_delivery']['amount'] += $delV;
+                        $deliveryPerformance['partial_delivery']['pieces'] += $netDelP;
+                        $deliveryPerformance['partial_delivery']['amount'] += $netDelV;
 
                         $deliveryPerformance['partial_return']['count']++;
-                        $deliveryPerformance['partial_return']['pieces'] += $retP;
-                        $deliveryPerformance['partial_return']['amount'] += ($retV > 0 ? $retV : max(0.0, floatval($pRow['total_amount']) - $delV));
+                        $deliveryPerformance['partial_return']['pieces'] += $netRetP;
+                        $deliveryPerformance['partial_return']['amount'] += $netRetV;
                     } elseif ($isFullReturn) {
                         $deliveryPerformance['full_return']['count']++;
                         $deliveryPerformance['full_return']['pieces'] += ($retP > 0 ? $retP : $delP);
@@ -15183,9 +15190,9 @@ switch ($module) {
                         "SELECT journal_id,
                                 COUNT(*) AS orders_count,
                                 COALESCE(SUM(CASE WHEN status = 'with_rep' THEN 1 ELSE 0 END), 0) AS active_count,
-                                COALESCE(SUM(CASE WHEN status IN ('delivered', 'partial_return') THEN 1 ELSE 0 END), 0) AS delivered_count,
+                                COALESCE(SUM(CASE WHEN status IN ('delivered', 'partial', 'partial_return') THEN 1 ELSE 0 END), 0) AS delivered_count,
                                 COALESCE(SUM(CASE WHEN status = 'deferred' THEN 1 ELSE 0 END), 0) AS deferred_count,
-                                COALESCE(SUM(CASE WHEN status IN ('returned', 'full_return', 'partial_return') THEN 1 ELSE 0 END), 0) AS returned_count,
+                                COALESCE(SUM(CASE WHEN status IN ('returned', 'full_return') THEN 1 ELSE 0 END), 0) AS returned_count,
                                 COALESCE(SUM(oi.qty_sum), 0) AS pieces_count
                          FROM rep_journal_orders rjo
                          LEFT JOIN (
@@ -15789,6 +15796,7 @@ switch ($module) {
                     }
                 }
 
+                $cairoNow = date('Y-m-d H:i:s');
                 if (empty($openRows)) {
                     $insertSql = "INSERT INTO rep_daily_journal (
                         rep_id, journal_date, employee, is_closed, closed_at, closed_by, 
@@ -15797,13 +15805,14 @@ switch ($module) {
                         orders_returned_count, pieces_returned, returned_value,
                         orders_postponed_count, pieces_postponed, postponed_value,
                         created_at
-                    ) VALUES (?, CURDATE(), ?, 1, NOW(), ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NOW())";
+                    ) VALUES (?, CURDATE(), ?, 1, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)";
                     execute_query($pdo, $insertSql, [
-                        $repId, $employeeInput ?: null, $userIdInput > 0 ? $userIdInput : null,
+                        $repId, $employeeInput ?: null, $cairoNow, $userIdInput > 0 ? $userIdInput : null,
                         $prevBalance, $paymentAction, $paymentAmount, $balanceAfterPayment, $balanceAfterPayment,
                         $delivCount ?: 0, $delivPieces ?: 0, $delivVal ?: 0,
                         $retCount ?: 0, $retPieces ?: 0, $retVal ?: 0,
-                        $postCount ?: 0, $postPieces ?: 0, $postVal ?: 0
+                        $postCount ?: 0, $postPieces ?: 0, $postVal ?: 0,
+                        $cairoNow
                     ]);
                     $newJournalId = intval($pdo->lastInsertId());
                     $dailyCode = 'DLY-' . str_pad($newJournalId, 5, '0', STR_PAD_LEFT);
@@ -15818,7 +15827,7 @@ switch ($module) {
 
                 $updateFields = [
                     "is_closed = 1",
-                    "closed_at = NOW()",
+                    "closed_at = ?",
                     "closed_by = COALESCE(closed_by, ?)",
                     "prev_balance = ?",
                     "payment_action = ?",
@@ -15827,6 +15836,7 @@ switch ($module) {
                     "closing_amount = ?"
                 ];
                 $updateParams = [
+                    $cairoNow,
                     $userIdInput > 0 ? $userIdInput : null,
                     $prevBalance,
                     $paymentAction,
@@ -15886,7 +15896,7 @@ switch ($module) {
                     }));
                     if (!empty($otherIds)) {
                         $inOthers = implode(',', $otherIds);
-                        execute_query($pdo, "UPDATE rep_daily_journal SET is_closed = 1, closed_at = NOW(), closed_by = COALESCE(closed_by, ?) WHERE id IN ($inOthers)", [$userIdInput > 0 ? $userIdInput : null]);
+                        execute_query($pdo, "UPDATE rep_daily_journal SET is_closed = 1, closed_at = ?, closed_by = COALESCE(closed_by, ?) WHERE id IN ($inOthers)", [$cairoNow, $userIdInput > 0 ? $userIdInput : null]);
                     }
                 }
 
@@ -20461,7 +20471,7 @@ switch ($module) {
             if ($status_filter !== '') {
                 $allowedStatuses = [$status_filter];
             } else {
-                $allowedStatuses = ['delivered', 'partial'];
+                $allowedStatuses = ['delivered', 'partial', 'partial_return'];
             }
             $statusIn = implode(',', array_map(fn($s) => $pdo->quote($s), $allowedStatuses));
 
@@ -20498,8 +20508,10 @@ switch ($module) {
 
                 $deliveredQtyExpr = "
                     CASE
-                        WHEN (rjo.status = 'partial' OR o.status = 'partial') AND COALESCE(rjo.returned_pieces, 0) > 0 AND COALESCE(o_tot.tot_qty, 0) > 0
+                        WHEN (rjo.status IN ('partial', 'partial_return') OR o.status IN ('partial', 'partial_return')) AND COALESCE(rjo.returned_pieces, 0) > 0 AND COALESCE(o_tot.tot_qty, 0) > 0
                         THEN GREATEST(0.0, oi.quantity * (1.0 - (LEAST(rjo.returned_pieces, o_tot.tot_qty) / o_tot.tot_qty)))
+                        WHEN (rjo.status IN ('partial', 'partial_return') OR o.status IN ('partial', 'partial_return')) AND COALESCE(rjo.returned_pieces, 0) = 0 AND COALESCE(o_tot.tot_qty, 0) > 0
+                        THEN GREATEST(0.0, oi.quantity * (1.0 - (1.0 / o_tot.tot_qty)))
                         ELSE oi.quantity
                     END
                 ";
@@ -20508,9 +20520,11 @@ switch ($module) {
                     SELECT rjo1.*
                     FROM rep_journal_orders rjo1
                     JOIN (
-                        SELECT order_id, MAX(id) AS max_id
-                        FROM rep_journal_orders
-                        GROUP BY order_id
+                        SELECT rjo_sub.order_id, MAX(rjo_sub.id) AS max_id
+                        FROM rep_journal_orders rjo_sub
+                        JOIN rep_daily_journal rdj_sub ON rdj_sub.id = rjo_sub.journal_id
+                        WHERE rdj_sub.is_closed = 1
+                        GROUP BY rjo_sub.order_id
                     ) latest ON rjo1.order_id = latest.order_id AND rjo1.id = latest.max_id
                 ) rjo ON rjo.order_id = o.id";
 
@@ -20544,7 +20558,9 @@ switch ($module) {
                 );
                 $totalDiscounts = floatval($discStmt->fetchColumn() ?: 0);
                 $summary['total_discounts'] = $totalDiscounts;
-                $summary['profit'] = max(0.0, floatval($summary['gross_profit']) - $totalDiscounts);
+                $summary['gross_revenue'] = floatval($summary['revenue'] ?? 0);
+                $summary['revenue'] = max(0.0, floatval($summary['revenue'] ?? 0) - $totalDiscounts);
+                $summary['profit'] = floatval($summary['gross_profit']) - $totalDiscounts;
                 $summary['margin_pct'] = floatval($summary['revenue']) > 0
                     ? round(floatval($summary['profit']) / floatval($summary['revenue']) * 100, 2)
                     : 0;
@@ -20755,15 +20771,17 @@ switch ($module) {
                     rjo.id IS NOT NULL 
                     AND rdj.is_closed = 1 
                     AND DATE(COALESCE(rdj.closed_at, rdj.journal_date)) BETWEEN ? AND ? 
-                    AND (rjo.status IN ('delivered', 'partial') OR (o.status IN ('delivered', 'partial') AND rjo.status NOT IN ('returned', 'full_return', 'with_rep', 'postponed')))
+                    AND (rjo.status IN ('delivered', 'partial', 'partial_return') OR (o.status IN ('delivered', 'partial', 'partial_return') AND rjo.status NOT IN ('returned', 'full_return', 'with_rep', 'postponed')))
                     $extraCond
                 ";
                 $baseParams = array_merge([$start, $end], $extraParams);
 
                 $deliveredQtyExpr = "
                     CASE
-                        WHEN (rjo.status = 'partial' OR o.status = 'partial') AND COALESCE(rjo.returned_pieces, 0) > 0 AND COALESCE(o_tot.tot_qty, 0) > 0
+                        WHEN (rjo.status IN ('partial', 'partial_return') OR o.status IN ('partial', 'partial_return')) AND COALESCE(rjo.returned_pieces, 0) > 0 AND COALESCE(o_tot.tot_qty, 0) > 0
                         THEN GREATEST(0.0, oi.quantity * (1.0 - (LEAST(rjo.returned_pieces, o_tot.tot_qty) / o_tot.tot_qty)))
+                        WHEN (rjo.status IN ('partial', 'partial_return') OR o.status IN ('partial', 'partial_return')) AND COALESCE(rjo.returned_pieces, 0) = 0 AND COALESCE(o_tot.tot_qty, 0) > 0
+                        THEN GREATEST(0.0, oi.quantity * (1.0 - (1.0 / o_tot.tot_qty)))
                         ELSE oi.quantity
                     END
                 ";
@@ -20772,9 +20790,11 @@ switch ($module) {
                     SELECT rjo1.*
                     FROM rep_journal_orders rjo1
                     JOIN (
-                        SELECT order_id, MAX(id) AS max_id
-                        FROM rep_journal_orders
-                        GROUP BY order_id
+                        SELECT rjo_sub.order_id, MAX(rjo_sub.id) AS max_id
+                        FROM rep_journal_orders rjo_sub
+                        JOIN rep_daily_journal rdj_sub ON rdj_sub.id = rjo_sub.journal_id
+                        WHERE rdj_sub.is_closed = 1
+                        GROUP BY rjo_sub.order_id
                     ) latest ON rjo1.order_id = latest.order_id AND rjo1.id = latest.max_id
                 ) rjo ON rjo.order_id = o.id";
 
@@ -21229,16 +21249,20 @@ switch ($module) {
                     SELECT rjo1.*
                     FROM rep_journal_orders rjo1
                     JOIN (
-                        SELECT order_id, MAX(id) AS max_id
-                        FROM rep_journal_orders
-                        GROUP BY order_id
+                        SELECT rjo_sub.order_id, MAX(rjo_sub.id) AS max_id
+                        FROM rep_journal_orders rjo_sub
+                        JOIN rep_daily_journal rdj_sub ON rdj_sub.id = rjo_sub.journal_id
+                        WHERE rdj_sub.is_closed = 1
+                        GROUP BY rjo_sub.order_id
                     ) latest ON rjo1.order_id = latest.order_id AND rjo1.id = latest.max_id
                 ) rjo ON rjo.order_id = o.id";
 
                 $deliveredQtyExpr = "
                     CASE
-                        WHEN (rjo.status = 'partial' OR o.status = 'partial' OR rjo.status = 'partial_return') AND COALESCE(rjo.returned_pieces, 0) > 0 AND COALESCE(o_tot.tot_qty, 0) > 0
+                        WHEN (rjo.status IN ('partial', 'partial_return') OR o.status IN ('partial', 'partial_return')) AND COALESCE(rjo.returned_pieces, 0) > 0 AND COALESCE(o_tot.tot_qty, 0) > 0
                         THEN GREATEST(0.0, oi.quantity * (1.0 - (LEAST(rjo.returned_pieces, o_tot.tot_qty) / o_tot.tot_qty)))
+                        WHEN (rjo.status IN ('partial', 'partial_return') OR o.status IN ('partial', 'partial_return')) AND COALESCE(rjo.returned_pieces, 0) = 0 AND COALESCE(o_tot.tot_qty, 0) > 0
+                        THEN GREATEST(0.0, oi.quantity * (1.0 - (1.0 / o_tot.tot_qty)))
                         WHEN rjo.status IN ('delivered', 'partial') OR o.status IN ('delivered', 'partial')
                         THEN oi.quantity
                         ELSE 0
@@ -21246,8 +21270,10 @@ switch ($module) {
                 ";
                 $returnedQtyExpr = "
                     CASE
-                        WHEN (rjo.status = 'partial' OR o.status = 'partial' OR rjo.status = 'partial_return') AND COALESCE(rjo.returned_pieces, 0) > 0 AND COALESCE(o_tot.tot_qty, 0) > 0
+                        WHEN (rjo.status IN ('partial', 'partial_return') OR o.status IN ('partial', 'partial_return')) AND COALESCE(rjo.returned_pieces, 0) > 0 AND COALESCE(o_tot.tot_qty, 0) > 0
                         THEN LEAST(oi.quantity, oi.quantity * (LEAST(rjo.returned_pieces, o_tot.tot_qty) / o_tot.tot_qty))
+                        WHEN (rjo.status IN ('partial', 'partial_return') OR o.status IN ('partial', 'partial_return')) AND COALESCE(rjo.returned_pieces, 0) = 0 AND COALESCE(o_tot.tot_qty, 0) > 0
+                        THEN LEAST(oi.quantity, oi.quantity * (1.0 / o_tot.tot_qty))
                         WHEN rjo.status IN ('returned', 'full_return', 'partial_return') OR o.status IN ('returned', 'full_return', 'partial_return')
                         THEN oi.quantity
                         ELSE 0
@@ -21296,9 +21322,9 @@ switch ($module) {
 
                 foreach ($rows as &$row) {
                     $row['product_id']       = intval($row['product_id'] ?? 0);
-                    $row['delivered_qty']    = intval($row['delivered_qty'] ?? 0);
-                    $row['returned_qty']     = intval($row['returned_qty'] ?? 0);
-                    $row['total_qty']        = $row['delivered_qty'] + $row['returned_qty'];
+                    $row['delivered_qty']    = round(floatval($row['delivered_qty'] ?? 0), 2);
+                    $row['returned_qty']     = round(floatval($row['returned_qty'] ?? 0), 2);
+                    $row['total_qty']        = round($row['delivered_qty'] + $row['returned_qty'], 2);
                     $row['delivered_amount'] = floatval($row['delivered_amount'] ?? 0);
                     $row['returned_amount']  = floatval($row['returned_amount'] ?? 0);
                 }
@@ -21363,9 +21389,11 @@ switch ($module) {
                         SELECT rjo1.*
                         FROM rep_journal_orders rjo1
                         JOIN (
-                            SELECT order_id, MAX(id) AS max_id
-                            FROM rep_journal_orders
-                            GROUP BY order_id
+                            SELECT rjo_sub.order_id, MAX(rjo_sub.id) AS max_id
+                            FROM rep_journal_orders rjo_sub
+                            JOIN rep_daily_journal rdj_sub ON rdj_sub.id = rjo_sub.journal_id
+                            WHERE rdj_sub.is_closed = 1
+                            GROUP BY rjo_sub.order_id
                         ) latest ON rjo1.order_id = latest.order_id AND rjo1.id = latest.max_id
                     ) rjo ON rjo.order_id = o.id
                     JOIN rep_daily_journal rdj ON rdj.id = rjo.journal_id
@@ -21723,9 +21751,11 @@ switch ($module) {
                     SELECT rjo1.*
                     FROM rep_journal_orders rjo1
                     JOIN (
-                        SELECT order_id, MAX(id) AS max_id
-                        FROM rep_journal_orders
-                        GROUP BY order_id
+                        SELECT rjo_sub.order_id, MAX(rjo_sub.id) AS max_id
+                        FROM rep_journal_orders rjo_sub
+                        JOIN rep_daily_journal rdj_sub ON rdj_sub.id = rjo_sub.journal_id
+                        WHERE rdj_sub.is_closed = 1
+                        GROUP BY rjo_sub.order_id
                     ) latest ON rjo1.order_id = latest.order_id AND rjo1.id = latest.max_id
                 ) rjo ON rjo.order_id = o.id";
 
@@ -21903,7 +21933,8 @@ switch ($module) {
                         
                         if ($isRepFineOrIncentive) {
                             $mappedType = 'penalty';
-                            if ($txType === 'rep_bonus_in' || $subtype === 'rep_bonus_in' || mb_strpos($title, 'حافز') !== false || floatval($r['amount']) >= 0) {
+                            $isExplicitPenalty = ($txType === 'rep_penalty' || $subtype === 'rep_penalty' || $subtype === 'status_penalty' || mb_strpos($title, 'غرامة') !== false || mb_strpos($title, 'خصم') !== false);
+                            if (!$isExplicitPenalty && ($txType === 'rep_bonus_in' || $subtype === 'rep_bonus_in' || mb_strpos($title, 'حافز') !== false || floatval($r['amount']) >= 0)) {
                                 $mappedType = 'bonus';
                             }
                             
@@ -22063,11 +22094,11 @@ switch ($module) {
                 $params = [];
 
                 if ($start) {
-                    $where[] = "j.journal_date >= ?";
+                    $where[] = "DATE(COALESCE(j.closed_at, j.journal_date)) >= ?";
                     $params[] = $start;
                 }
                 if ($end) {
-                    $where[] = "j.journal_date <= ?";
+                    $where[] = "DATE(COALESCE(j.closed_at, j.journal_date)) <= ?";
                     $params[] = $end;
                 }
                 if ($repId) {
@@ -22093,12 +22124,14 @@ switch ($module) {
 
                 $repFinesMap = [];
                 $repIncentivesMap = [];
+                $repLiveBalanceMap = [];
                 if (table_exists($pdo, 'transactions')) {
-                    $txParams = [$start . ' 00:00:00', $end . ' 23:59:59'];
+                    $repRelType = pick_allowed_enum($pdo, 'transactions', 'related_to_type', 'rep', ['rep', 'employee', 'none']);
+                    $txParams = [$repRelType, $start . ' 00:00:00', $end . ' 23:59:59'];
                     $txSql = "
                         SELECT t.related_to_id as rep_id, t.type, t.amount, t.details
                         FROM transactions t
-                        WHERE t.transaction_date BETWEEN ? AND ?
+                        WHERE t.related_to_type = ? AND t.transaction_date BETWEEN ? AND ?
                     ";
                     $txStmt = execute_query($pdo, $txSql, $txParams);
                     while ($tx = $txStmt->fetch(PDO::FETCH_ASSOC)) {
@@ -22112,6 +22145,18 @@ switch ($module) {
                         } elseif (strpos($sub, 'bonus') !== false || strpos($sub, 'incentive') !== false || strpos($sub, 'حافز') !== false) {
                             $repIncentivesMap[$rId] = ($repIncentivesMap[$rId] ?? 0) + $amt;
                         }
+                    }
+
+                    $balStmt = execute_query(
+                        $pdo,
+                        "SELECT related_to_id AS rep_id, COALESCE(SUM(amount), 0) AS bal
+                         FROM transactions
+                         WHERE related_to_type = ?
+                         GROUP BY related_to_id",
+                        [$repRelType]
+                    );
+                    while ($bRow = $balStmt->fetch(PDO::FETCH_ASSOC)) {
+                        $repLiveBalanceMap[intval($bRow['rep_id'])] = floatval($bRow['bal']);
                     }
                 }
 
@@ -22154,6 +22199,8 @@ switch ($module) {
                         $returnedPieces  = 0;
                         $returnedVal     = 0.0;
                         $interimPayments = 0.0;
+                        $closeCollected  = 0.0;
+                        $closePaid       = 0.0;
 
                         foreach ($journals as $j) {
                             $newOrdersCount += intval($j['orders_assigned_count'] ?? 0);
@@ -22162,8 +22209,14 @@ switch ($module) {
 
                             $pAct = strtolower(trim($j['payment_action'] ?? ''));
                             $pAmt = abs(floatval($j['payment_amount'] ?? 0));
-                            if ($pAct === 'collect') $paidCollected += $pAmt;
-                            elseif ($pAct === 'pay') $paidToRep += $pAmt;
+                            $jClosed = intval($j['is_closed'] ?? 0) === 1;
+                            if ($jClosed) {
+                                if ($pAct === 'collect') $closeCollected += $pAmt;
+                                elseif ($pAct === 'pay') $closePaid += $pAmt;
+                            } else {
+                                if ($pAct === 'collect') $paidCollected += $pAmt;
+                                elseif ($pAct === 'pay') $paidToRep += $pAmt;
+                            }
 
                             $deliveredOrders += intval($j['orders_delivered_count'] ?? 0);
                             $deliveredPieces += intval($j['pieces_delivered'] ?? 0);
@@ -22184,24 +22237,21 @@ switch ($module) {
                         $totalPiecesCount = $oldPiecesCount + $newPiecesCount;
                         $totalOrdersVal   = $oldOrdersVal + $newOrdersVal;
 
-                        $startNetBalance = $prevBalance + $totalOrdersVal - $paidCollected + $paidToRep;
-                        $beforeReturns   = $deliveredVal + $returnedVal + $prevBalance;
+                        $startNetBalance = floatval($firstJ['final_before_payment'] ?? ($prevBalance - $newOrdersVal)) + $paidCollected - $paidToRep;
 
                         $fines = floatval($repFinesMap[$rId] ?? 0);
                         $incentives = floatval($repIncentivesMap[$rId] ?? 0);
 
-                        $closeCollected = 0.0;
-                        $closePaid = 0.0;
-                        $finalClosingBal = floatval($lastJ['closing_amount'] ?? 0);
+                        $lastIsClosed = intval($lastJ['is_closed'] ?? 0) === 1;
+                        $finalClosingBal = $lastIsClosed
+                            ? floatval($lastJ['closing_amount'] ?? ($lastJ['balance_after_payment'] ?? 0))
+                            : floatval($repLiveBalanceMap[$rId] ?? ($lastJ['balance_after_payment'] ?? 0));
 
-                        $netRequiredToClose = $beforeReturns - $returnedVal - $interimPayments - $fines + $incentives;
-                        if ($finalClosingBal != 0) {
-                            $diff = $netRequiredToClose - $finalClosingBal;
-                            if ($diff > 0) $closeCollected = $diff;
-                            elseif ($diff < 0) $closePaid = abs($diff);
-                        } else {
-                            $closeCollected = max(0, $netRequiredToClose);
-                        }
+                        $lastPrevBal = floatval($lastJ['prev_balance'] ?? $prevBalance);
+                        $debtBeforeClose = $lastIsClosed
+                            ? ($lastPrevBal < 0 ? abs($lastPrevBal) : 0.0)
+                            : ($finalClosingBal < 0 ? abs($finalClosingBal) : 0.0);
+                        $beforeReturns = $debtBeforeClose + $returnedVal + $interimPayments;
 
                         $processedRows[] = [
                             'seq'                     => $seq++,
@@ -22261,11 +22311,12 @@ switch ($module) {
                         $totalPiecesCount = intval($j['total_pieces_count'] ?? ($oldPiecesCount + $newPiecesCount));
                         $totalOrdersVal   = floatval($j['total_orders_value'] ?? ($oldOrdersVal + $newOrdersVal));
 
+                        $jClosed = intval($j['is_closed'] ?? 0) === 1;
                         $pAct = strtolower(trim($j['payment_action'] ?? ''));
                         $pAmt = abs(floatval($j['payment_amount'] ?? 0));
-                        $paidCollected = ($pAct === 'collect') ? $pAmt : 0.0;
-                        $paidToRep = ($pAct === 'pay') ? $pAmt : 0.0;
-                        $startNetBal = floatval($j['balance_after_payment'] ?? ($prevBalance + $totalOrdersVal - $paidCollected + $paidToRep));
+                        $paidCollected = (!$jClosed && $pAct === 'collect') ? $pAmt : 0.0;
+                        $paidToRep = (!$jClosed && $pAct === 'pay') ? $pAmt : 0.0;
+                        $startNetBal = floatval($j['final_before_payment'] ?? ($prevBalance - $newOrdersVal)) + $paidCollected - $paidToRep;
 
                         $deliveredOrders = intval($j['orders_delivered_count'] ?? 0);
                         $deliveredPieces = intval($j['pieces_delivered'] ?? 0);
@@ -22280,22 +22331,20 @@ switch ($module) {
                         $returnedVal     = floatval($j['returned_value'] ?? 0);
 
                         $interimPayments = floatval($j['interim_payment_amount'] ?? 0);
-                        $beforeReturns   = $deliveredVal + $returnedVal + $prevBalance;
 
-                        $fines = 0.0;
-                        $incentives = 0.0;
-                        $finalClosingBal = floatval($j['closing_amount'] ?? 0);
+                        $fines = floatval($repFinesMap[$rId] ?? 0);
+                        $incentives = floatval($repIncentivesMap[$rId] ?? 0);
 
-                        $closeCollected = 0.0;
-                        $closePaid = 0.0;
-                        $netRequiredToClose = $beforeReturns - $returnedVal - $interimPayments;
-                        if ($finalClosingBal != 0) {
-                            $diff = $netRequiredToClose - $finalClosingBal;
-                            if ($diff > 0) $closeCollected = $diff;
-                            elseif ($diff < 0) $closePaid = abs($diff);
-                        } else {
-                            $closeCollected = max(0, $netRequiredToClose);
-                        }
+                        $closeCollected = ($jClosed && $pAct === 'collect') ? $pAmt : 0.0;
+                        $closePaid = ($jClosed && $pAct === 'pay') ? $pAmt : 0.0;
+                        $finalClosingBal = $jClosed
+                            ? floatval($j['closing_amount'] ?? ($j['balance_after_payment'] ?? 0))
+                            : floatval($repLiveBalanceMap[$rId] ?? ($j['balance_after_payment'] ?? 0));
+
+                        $debtBeforeClose = $jClosed
+                            ? ($prevBalance < 0 ? abs($prevBalance) : 0.0)
+                            : ($finalClosingBal < 0 ? abs($finalClosingBal) : 0.0);
+                        $beforeReturns = $debtBeforeClose + $returnedVal + $interimPayments;
 
                         $processedRows[] = [
                             'seq'                     => $seq++,
@@ -22695,38 +22744,34 @@ switch ($module) {
                 // 3. Profit & Loss: Products Sold
                 $salesCostExpr = $hasPV
                     ? "COALESCE(
-                        NULLIF((SELECT pv2.cost_price FROM product_variants pv2 WHERE pv2.product_id = COALESCE(ppar.id, pv.product_id, oi.product_id) AND pv2.cost_price > 0 LIMIT 1), 0),
                         NULLIF(pv.cost_price, 0),
                         NULLIF(pv.purchase_price, 0),
+                        NULLIF((SELECT pv2.cost_price FROM product_variants pv2 WHERE pv2.product_id = COALESCE(ppar.id, pv.product_id, oi.product_id) AND pv2.cost_price > 0 ORDER BY pv2.id ASC LIMIT 1), 0),
                         0
                     )"
                     : "0";
+
+                $salesWhereCond = "(
+                    (rdj.is_closed = 1 AND rjo.status IN ('delivered', 'partial', 'partial_return') AND DATE(COALESCE(rdj.closed_at, rdj.journal_date)) BETWEEN ? AND ?)
+                    OR (o.status IN ('delivered', 'partial', 'partial_return') AND (rdj.id IS NULL OR rdj.is_closed = 0) AND DATE(o.created_at) BETWEEN ? AND ?)
+                )";
+                $soldQtyCase = "
+                    CASE
+                        WHEN (COALESCE(rjo.status, o.status) IN ('partial', 'partial_return')) AND COALESCE(rjo.returned_pieces, 0) > 0 AND COALESCE(o_tot.tot_qty, 0) > 0
+                        THEN GREATEST(0.0, oi.quantity * (1.0 - (LEAST(rjo.returned_pieces, o_tot.tot_qty) / o_tot.tot_qty)))
+                        WHEN (COALESCE(rjo.status, o.status) IN ('partial', 'partial_return')) AND COALESCE(rjo.returned_pieces, 0) = 0 AND COALESCE(o_tot.tot_qty, 0) > 0
+                        THEN GREATEST(0.0, oi.quantity * (1.0 - (1.0 / o_tot.tot_qty)))
+                        ELSE oi.quantity
+                    END
+                ";
 
                 $salesSql = "
                     SELECT 
                         COALESCE(ppar.id, pv.product_id, oi.product_id) AS product_id,
                         COALESCE(ppar.name, pv.name, CONCAT('منتج #', oi.product_id)) AS product_name,
-                        SUM(
-                            CASE
-                                WHEN (COALESCE(rjo.status, o.status) = 'partial') AND COALESCE(rjo.returned_pieces, 0) > 0 AND COALESCE(o_tot.tot_qty, 0) > 0
-                                THEN GREATEST(0.0, oi.quantity * (1.0 - (LEAST(rjo.returned_pieces, o_tot.tot_qty) / o_tot.tot_qty)))
-                                ELSE oi.quantity
-                            END
-                        ) AS sold_qty,
-                        SUM(
-                            CASE
-                                WHEN (COALESCE(rjo.status, o.status) = 'partial') AND COALESCE(rjo.returned_pieces, 0) > 0 AND COALESCE(o_tot.tot_qty, 0) > 0
-                                THEN GREATEST(0.0, oi.quantity * (1.0 - (LEAST(rjo.returned_pieces, o_tot.tot_qty) / o_tot.tot_qty)))
-                                ELSE oi.quantity
-                            END * oi.price_per_unit
-                        ) AS sales_revenue,
-                        SUM(
-                            CASE
-                                WHEN (COALESCE(rjo.status, o.status) = 'partial') AND COALESCE(rjo.returned_pieces, 0) > 0 AND COALESCE(o_tot.tot_qty, 0) > 0
-                                THEN GREATEST(0.0, oi.quantity * (1.0 - (LEAST(rjo.returned_pieces, o_tot.tot_qty) / o_tot.tot_qty)))
-                                ELSE oi.quantity
-                            END * COALESCE(NULLIF(oi.cost_price, 0), {$salesCostExpr})
-                        ) AS sales_cost
+                        SUM({$soldQtyCase}) AS sold_qty,
+                        SUM({$soldQtyCase} * oi.price_per_unit) AS sales_revenue,
+                        SUM({$soldQtyCase} * COALESCE(NULLIF(oi.cost_price, 0), {$salesCostExpr})) AS sales_cost
                     FROM order_items oi
                     JOIN orders o ON o.id = oi.order_id
                     LEFT JOIN (
@@ -22739,16 +22784,27 @@ switch ($module) {
                     ) o_tot ON o_tot.order_id = o.id
                     LEFT JOIN product_variants pv ON pv.id = oi.product_id
                     LEFT JOIN products ppar ON ppar.id = pv.product_id
-                    WHERE (
-                        (rdj.is_closed = 1 AND rjo.status IN ('delivered', 'partial') AND DATE(COALESCE(rdj.closed_at, rdj.journal_date)) BETWEEN ? AND ?)
-                        OR (o.status IN ('delivered', 'partial') AND (rdj.id IS NULL OR rdj.is_closed = 0) AND DATE(o.created_at) BETWEEN ? AND ?)
-                    )
+                    WHERE {$salesWhereCond}
                     GROUP BY product_id, product_name
                     ORDER BY sales_revenue DESC
                 ";
                 $stmtSales = $pdo->prepare($salesSql);
                 $stmtSales->execute([$start, $end, $start, $end]);
                 $salesRows = $stmtSales->fetchAll(PDO::FETCH_ASSOC);
+
+                $discSalesSql = "
+                    SELECT COALESCE(SUM(COALESCE(o.discount_amount, 0)), 0)
+                    FROM orders o
+                    LEFT JOIN (
+                        SELECT order_id, MAX(id) AS max_id FROM rep_journal_orders GROUP BY order_id
+                    ) latest_rjo ON latest_rjo.order_id = o.id
+                    LEFT JOIN rep_journal_orders rjo ON rjo.id = latest_rjo.max_id
+                    LEFT JOIN rep_daily_journal rdj ON rdj.id = rjo.journal_id
+                    WHERE {$salesWhereCond}
+                ";
+                $stmtDiscSales = $pdo->prepare($discSalesSql);
+                $stmtDiscSales->execute([$start, $end, $start, $end]);
+                $totalSalesDiscounts = floatval($stmtDiscSales->fetchColumn() ?: 0);
 
                 $profitLossRows = [];
                 $totSoldQty = 0.0;
@@ -22834,6 +22890,8 @@ switch ($module) {
                     $totalBonuses += floatval($stmtTxBon->fetchColumn() ?: 0);
                 }
 
+                $totSalesRev = max(0.0, $totSalesRev - $totalSalesDiscounts);
+                $totProductProfit = $totProductProfit - $totalSalesDiscounts;
                 $totalPenalties = round($totalPenalties, 2);
                 $totalBonuses = round($totalBonuses, 2);
                 $netCompanyProfit = $totProductProfit - $totalExpenses + $totalPenalties - $totalBonuses;

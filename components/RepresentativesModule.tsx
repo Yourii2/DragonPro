@@ -642,7 +642,7 @@ const RepresentativesModule: React.FC<RepresentativesModuleProps> = ({ initialVi
 
     if (sortedRows.length > 0) {
       const latestRow = sortedRows[sortedRows.length - 1];
-      totals.withRep = toNum(latestRow?.deferred_orders_count ?? latestRow?.deferredCount ?? 0);
+      totals.withRep = toNum(latestRow?.active_orders_count ?? 0) + toNum(latestRow?.deferred_orders_count ?? latestRow?.deferredCount ?? 0);
     }
 
     // total received MUST mathematically equal what they accomplished + what's still with them
