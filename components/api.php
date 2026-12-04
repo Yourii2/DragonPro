@@ -14915,6 +14915,15 @@ switch ($module) {
                 if ($nextOrderStatus !== null) {
                     $updateSql = "UPDATE orders SET status = ?";
                     $updateParams = [$nextOrderStatus];
+                    if (
+                        in_array($currentOrdStatus, ['returned', 'full_return', 'cancelled'], true) &&
+                        in_array($nextOrderStatus, ['pending', 'confirmed', 'postponed', 'no_answer'], true)
+                    ) {
+                        $updateSql .= ", rep_id = NULL";
+                        if (column_exists($pdo, 'orders', 'shipping_company_id')) {
+                            $updateSql .= ", shipping_company_id = NULL";
+                        }
+                    }
                     if (column_exists($pdo, 'orders', 'updated_at')) {
                         $updateSql .= ", updated_at = NOW()";
                     }
