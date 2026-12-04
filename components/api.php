@@ -9489,7 +9489,7 @@ switch ($module) {
                     rjo.id IS NOT NULL 
                     AND rdj.is_closed = 1 
                     AND DATE(COALESCE(rdj.closed_at, rdj.journal_date)) BETWEEN ? AND ?
-                    AND (rjo.status IN ($statusIn) OR (o.status IN ($statusIn) AND rjo.status NOT IN ('returned', 'full_return', 'with_rep', 'postponed')))
+                    AND (rjo.status IN ($statusIn) OR (rjo.status = 'with_rep' AND o.status IN ($statusIn)))
                 )
             ";
             $baseParams = [$rangeStart, $rangeEnd];
@@ -9499,7 +9499,7 @@ switch ($module) {
                     rjo.id IS NOT NULL 
                     AND rdj.is_closed = 1 
                     AND DATE(COALESCE(rdj.closed_at, rdj.journal_date)) BETWEEN ? AND ?
-                    AND (rjo.status IN ($statusIn) OR (o.status IN ($statusIn) AND rjo.status NOT IN ('returned', 'full_return', 'with_rep', 'postponed')))
+                    AND (rjo.status IN ($statusIn) OR (rjo.status = 'with_rep' AND o.status IN ($statusIn)))
                 )
             ";
             $prevParams = [$prevStart, $prevEnd];
@@ -12985,6 +12985,22 @@ switch ($module) {
                     $allowedStatus = pick_allowed_enum($pdo, 'orders', 'status', $status, $allOrderStatuses);
                     $set_parts[] = 'status = ?';
                     $values[] = $allowedStatus;
+
+                    // When reactivating a returned/cancelled order (back to pending/confirmed/postponed/no_answer)
+                    // without explicitly assigning a new rep, clear the stale rep_id so it doesn't re-enter old rep custody.
+                    if (
+                        in_array(strtolower(trim((string)$prevStatus)), ['returned', 'full_return', 'cancelled'], true) &&
+                        in_array($allowedStatus, ['pending', 'confirmed', 'postponed', 'no_answer'], true)
+                    ) {
+                        if (!$repIdProvided) {
+                            $set_parts[] = 'rep_id = ?';
+                            $values[] = null;
+                        }
+                        if ($hasShipCol && !$shippingCompanyProvided) {
+                            $set_parts[] = 'shipping_company_id = ?';
+                            $values[] = null;
+                        }
+                    }
                 }
                 if (array_key_exists('address', $input) && column_exists($pdo, 'orders', 'address')) {
                     $set_parts[] = 'address = ?';
@@ -20491,7 +20507,7 @@ switch ($module) {
                 rjo.id IS NOT NULL 
                 AND rdj.is_closed = 1 
                 AND DATE(COALESCE(rdj.closed_at, rdj.journal_date)) BETWEEN ? AND ? 
-                AND (rjo.status IN ($statusIn) OR (o.status IN ($statusIn) AND rjo.status NOT IN ('returned', 'full_return', 'with_rep', 'postponed')))
+                AND (rjo.status IN ($statusIn) OR (rjo.status = 'with_rep' AND o.status IN ($statusIn)))
                 $extraCond
             ";
             $baseParams = array_merge([$start, $end], $extraParams);
@@ -20771,7 +20787,7 @@ switch ($module) {
                     rjo.id IS NOT NULL 
                     AND rdj.is_closed = 1 
                     AND DATE(COALESCE(rdj.closed_at, rdj.journal_date)) BETWEEN ? AND ? 
-                    AND (rjo.status IN ('delivered', 'partial', 'partial_return') OR (o.status IN ('delivered', 'partial', 'partial_return') AND rjo.status NOT IN ('returned', 'full_return', 'with_rep', 'postponed')))
+                    AND (rjo.status IN ('delivered', 'partial', 'partial_return') OR (rjo.status = 'with_rep' AND o.status IN ('delivered', 'partial', 'partial_return')))
                     $extraCond
                 ";
                 $baseParams = array_merge([$start, $end], $extraParams);
