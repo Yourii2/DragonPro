@@ -18779,9 +18779,11 @@ switch ($module) {
                             $rawPid = intval($it['product_id']);
                             $qty = intval($it['quantity']);
                             if ($rawPid <= 0 || $qty <= 0) continue;
-                            $pid = function_exists('confirmation_resolve_order_variant')
-                                ? confirmation_resolve_order_variant($pdo, $rawPid, $warehouseId)
-                                : $rawPid;
+                            $pid = $rawPid;
+                            if (function_exists('confirmation_resolve_order_variant')) {
+                                $resolvedVar = confirmation_resolve_order_variant($pdo, $rawPid, $warehouseId);
+                                $pid = intval($resolvedVar['id'] ?? $rawPid);
+                            }
                             if ($pid <= 0) continue;
                             if (!isset($productSummary[$pid])) {
                                 $productSummary[$pid] = ['total_qty' => 0, 'order_items' => []];
