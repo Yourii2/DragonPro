@@ -1717,7 +1717,7 @@ if (!function_exists('attendance_driver_pull_logs')) {
             $logs = [];
             $position = 0;
             $hasMore = true;
-            $loopLimit = 25; // max 1250 records per pull
+            $loopLimit = 200; // max 10000 records per pull
 
             while ($hasMore && $loopLimit-- > 0) {
                 $payload = [
@@ -1877,6 +1877,14 @@ if (!function_exists('attendance_pull_and_store')) {
         }
 
         execute_query($pdo, "UPDATE attendance_devices SET last_sync_at = NOW() WHERE id = ?", [$device_id]);
+
+        if ($inserted > 0 && function_exists('attendance_generate_summary_range')) {
+            try {
+                attendance_generate_summary_range($pdo, $start_date, $end_date);
+            } catch (Exception $eSum) {
+                // Keep pull result successful even if summary generation hits a non-fatal issue
+            }
+        }
 
         $msg = "تم سحب $inserted حركة جديدة بنجاح.";
         if ($mappedEmployees > 0) {
@@ -2810,6 +2818,75 @@ function assert_rep_daily_is_open($pdo, $journalId) {
     return true;
 }
 
+/**
+ * Compute the return credit to reverse for an order's current custody cycle,
+ * excluding historical returns from earlier assignment cycles that were already
+ * settled or re-assigned.
+ */
+function compute_current_order_return_credit_to_reverse($pdo, $repRelatedType, $repId, $orderId, $jRow = null) {
+    $repId = intval($repId);
+    $orderId = intval($orderId);
+
+    // Find the latest assignment transaction where this order was handed to this rep
+    $assignRows = execute_query($pdo,
+        "SELECT id, details
+         FROM transactions
+         WHERE related_to_type = ? AND related_to_id = ?
+           AND type IN ('rep_assignment', 'sale', 'rep_settlement')
+           AND details LIKE '%\"orders\"%'
+         ORDER BY id DESC
+         LIMIT 200",
+        [$repRelatedType, $repId]
+    )->fetchAll(PDO::FETCH_ASSOC);
+
+    $lastAssignTxId = 0;
+    foreach ($assignRows as $ar) {
+        $det = json_decode($ar['details'] ?? '', true);
+        if (is_array($det) && !empty($det['orders']) && is_array($det['orders'])) {
+            if (in_array($orderId, array_map('intval', $det['orders']), true)) {
+                $lastAssignTxId = intval($ar['id']);
+                break;
+            }
+        }
+    }
+
+    $idFilterSql = $lastAssignTxId > 0 ? " AND id > ?" : "";
+    $baseParams = [$repRelatedType, $repId, (string)$orderId];
+    if ($lastAssignTxId > 0) {
+        $baseParams[] = $lastAssignTxId;
+    }
+
+    $returnCreditStmt = execute_query($pdo,
+        "SELECT COALESCE(SUM(amount), 0)
+         FROM transactions
+         WHERE related_to_type = ? AND related_to_id = ?
+           AND JSON_UNQUOTE(JSON_EXTRACT(CASE WHEN JSON_VALID(details) THEN details ELSE NULL END, '$.order_id')) = ?
+           AND JSON_UNQUOTE(JSON_EXTRACT(CASE WHEN JSON_VALID(details) THEN details ELSE NULL END, '$.subtype')) IN ('partial_return', 'full_return')"
+        . $idFilterSql,
+        $baseParams
+    );
+    $totalCredits = floatval($returnCreditStmt->fetchColumn() ?? 0);
+
+    $undoDebitStmt = execute_query($pdo,
+        "SELECT COALESCE(SUM(ABS(amount)), 0)
+         FROM transactions
+         WHERE related_to_type = ? AND related_to_id = ?
+           AND JSON_UNQUOTE(JSON_EXTRACT(CASE WHEN JSON_VALID(details) THEN details ELSE NULL END, '$.order_id')) = ?
+           AND JSON_UNQUOTE(JSON_EXTRACT(CASE WHEN JSON_VALID(details) THEN details ELSE NULL END, '$.subtype')) = 'undo_return'"
+        . $idFilterSql,
+        $baseParams
+    );
+    $alreadyReversed = floatval($undoDebitStmt->fetchColumn() ?? 0);
+    $returnCreditToReverse = max(0.0, $totalCredits - $alreadyReversed);
+
+    $journalReturnedVal = floatval($jRow['returned_value'] ?? 0);
+    if ($returnCreditToReverse <= 0 && $journalReturnedVal > 0) {
+        $returnCreditToReverse = $journalReturnedVal;
+    }
+
+    return $returnCreditToReverse;
+}
+
 function ensure_order_confirmation_assignments_table($pdo) {
     static $checked = false;
     if ($checked) return;
@@ -3484,25 +3561,21 @@ function attendance_is_weekly_off($shift, $work_date) {
     return false;
 }
 
-function attendance_calculate_summary($pdo, $employee_id, $work_date, $shift) {
-    $startTime = $shift['start_time'];
-    $endTime = $shift['end_time'];
-    $isNight = intval($shift['is_night_shift'] ?? 0) === 1;
-
-    $startDateTime = new DateTime($work_date . ' ' . $startTime);
-    $endDateTime = new DateTime($work_date . ' ' . $endTime);
-    if ($isNight || $endDateTime <= $startDateTime) {
-        $endDateTime->modify('+1 day');
+function attendance_compute_shift_metrics($firstIn, $lastOut, DateTime $startDateTime, DateTime $endDateTime, array $shift) {
+    // Handle single-punch days so one punch is not counted as both check-in and check-out
+    if ($firstIn && $lastOut) {
+        $inTs = strtotime($firstIn);
+        $outTs = strtotime($lastOut);
+        if (abs($outTs - $inTs) <= 60) {
+            $distStart = abs($inTs - $startDateTime->getTimestamp());
+            $distEnd = abs($inTs - $endDateTime->getTimestamp());
+            if ($distStart <= $distEnd) {
+                $lastOut = null;
+            } else {
+                $firstIn = null;
+            }
+        }
     }
-
-    $stmt = execute_query(
-        $pdo,
-        "SELECT MIN(check_time) as first_in, MAX(check_time) as last_out FROM attendance_logs WHERE employee_id = ? AND check_time BETWEEN ? AND ?",
-        [$employee_id, $startDateTime->format('Y-m-d H:i:s'), $endDateTime->format('Y-m-d H:i:s')]
-    );
-    $row = $stmt->fetch(PDO::FETCH_ASSOC);
-    $firstIn = $row['first_in'] ?? null;
-    $lastOut = $row['last_out'] ?? null;
 
     $lateMinutes = 0;
     $earlyMinutes = 0;
@@ -3550,6 +3623,33 @@ function attendance_calculate_summary($pdo, $employee_id, $work_date, $shift) {
         'is_absent' => $isAbsent,
         'status' => $status
     ];
+}
+
+function attendance_calculate_summary($pdo, $employee_id, $work_date, $shift) {
+    $startTime = $shift['start_time'];
+    $endTime = $shift['end_time'];
+    $isNight = intval($shift['is_night_shift'] ?? 0) === 1;
+
+    $startDateTime = new DateTime($work_date . ' ' . $startTime);
+    $endDateTime = new DateTime($work_date . ' ' . $endTime);
+    if ($isNight || $endDateTime <= $startDateTime) {
+        $endDateTime->modify('+1 day');
+    }
+
+    // Search with buffer so early check-ins and overtime check-outs are captured
+    $searchStart = (clone $startDateTime)->modify('-4 hours');
+    $searchEnd = (clone $endDateTime)->modify('+6 hours');
+
+    $stmt = execute_query(
+        $pdo,
+        "SELECT MIN(check_time) as first_in, MAX(check_time) as last_out FROM attendance_logs WHERE employee_id = ? AND check_time BETWEEN ? AND ?",
+        [$employee_id, $searchStart->format('Y-m-d H:i:s'), $searchEnd->format('Y-m-d H:i:s')]
+    );
+    $row = $stmt->fetch(PDO::FETCH_ASSOC);
+    $firstIn = $row['first_in'] ?? null;
+    $lastOut = $row['last_out'] ?? null;
+
+    return attendance_compute_shift_metrics($firstIn, $lastOut, $startDateTime, $endDateTime, $shift);
 }
 
 function attendance_generate_summary_range($pdo, $start, $end) {
@@ -3633,7 +3733,11 @@ function attendance_calculate_worker_summary($pdo, $worker_id, $work_date, $shif
         $endDateTime->modify('+1 day');
     }
 
-    $params = [$worker_id, $startDateTime->format('Y-m-d H:i:s'), $endDateTime->format('Y-m-d H:i:s')];
+    // Search with buffer so early check-ins and overtime check-outs are captured
+    $searchStart = (clone $startDateTime)->modify('-4 hours');
+    $searchEnd = (clone $endDateTime)->modify('+6 hours');
+
+    $params = [$worker_id, $searchStart->format('Y-m-d H:i:s'), $searchEnd->format('Y-m-d H:i:s')];
     $sql = "SELECT MIN(l.check_time) as first_in, MAX(l.check_time) as last_out
             FROM attendance_logs l
             JOIN attendance_device_workers mw ON mw.device_id = l.device_id AND mw.device_user_id = l.device_user_id
@@ -3659,7 +3763,7 @@ function attendance_calculate_worker_summary($pdo, $worker_id, $work_date, $shif
                 $stmt = execute_query(
                     $pdo,
                     "SELECT MIN(check_time) as first_in, MAX(check_time) as last_out FROM attendance_logs WHERE device_user_id = ? AND check_time BETWEEN ? AND ?",
-                    [$fp, $startDateTime->format('Y-m-d H:i:s'), $endDateTime->format('Y-m-d H:i:s')]
+                    [$fp, $searchStart->format('Y-m-d H:i:s'), $searchEnd->format('Y-m-d H:i:s')]
                 );
                 $row = $stmt->fetch(PDO::FETCH_ASSOC);
                 $firstIn = $row['first_in'] ?? null;
@@ -3670,52 +3774,7 @@ function attendance_calculate_worker_summary($pdo, $worker_id, $work_date, $shif
         }
     }
 
-    $lateMinutes = 0;
-    $earlyMinutes = 0;
-    $overtimeMinutes = 0;
-
-    if ($firstIn) {
-        $firstInDt = new DateTime($firstIn);
-        $graceIn = intval($shift['grace_in_minutes'] ?? 0);
-        $shiftStart = clone $startDateTime;
-        $shiftStart->modify('+' . $graceIn . ' minutes');
-        if ($firstInDt > $shiftStart) {
-            $lateMinutes = intval(($firstInDt->getTimestamp() - $shiftStart->getTimestamp()) / 60);
-        }
-    }
-
-    if ($lastOut) {
-        $lastOutDt = new DateTime($lastOut);
-        $graceOut = intval($shift['grace_out_minutes'] ?? 0);
-        $shiftEnd = clone $endDateTime;
-        $shiftEnd->modify('-' . $graceOut . ' minutes');
-        if ($lastOutDt < $shiftEnd) {
-            $earlyMinutes = intval(($shiftEnd->getTimestamp() - $lastOutDt->getTimestamp()) / 60);
-        }
-        if ($lastOutDt > $endDateTime) {
-            $overtimeMinutes = intval(($lastOutDt->getTimestamp() - $endDateTime->getTimestamp()) / 60);
-        }
-    }
-
-    $hasLogs = !empty($firstIn) || !empty($lastOut);
-    $status = 'present';
-    $isAbsent = 0;
-    if (!$hasLogs) {
-        $status = 'absent';
-        $isAbsent = 1;
-    } elseif ($lateMinutes > 0) {
-        $status = 'late';
-    }
-
-    return [
-        'first_in' => $firstIn,
-        'last_out' => $lastOut,
-        'late_minutes' => $lateMinutes,
-        'early_leave_minutes' => $earlyMinutes,
-        'overtime_minutes' => $overtimeMinutes,
-        'is_absent' => $isAbsent,
-        'status' => $status
-    ];
+    return attendance_compute_shift_metrics($firstIn, $lastOut, $startDateTime, $endDateTime, $shift);
 }
 
 function attendance_generate_worker_summary_range($pdo, $start, $end) {
@@ -9215,6 +9274,8 @@ switch ($module) {
             }
             execute_query($pdo, "DELETE FROM attendance_device_users WHERE employee_id = ?", [$employee_id]);
             execute_query($pdo, "INSERT INTO attendance_device_users (device_id, employee_id, device_user_id) VALUES (?, ?, ?)", [$device_id, $employee_id, $device_user_id]);
+            // Backfill any existing unmapped logs for this device user
+            execute_query($pdo, "UPDATE attendance_logs SET employee_id = ? WHERE device_id = ? AND device_user_id = ? AND employee_id IS NULL", [$employee_id, $device_id, $device_user_id]);
             echo json_encode(['success' => true]);
             break;
         }
@@ -12608,16 +12669,35 @@ switch ($module) {
                     $gov = trim((string)($ord['governorate'] ?? ''));
                     $address = trim((string)($ord['address'] ?? ''));
 
-                    // find existing customer by customerId (if provided), then by phone (phone1 or phone2), then by exact name, otherwise create
+                    // find existing customer by customerId (if provided), then by phone (phone1 or phone2) ONLY when name matches (or no name provided), then by exact name when no phone provided, otherwise create
                     $customerId = null;
+                    $matchedByExplicitId = false;
                     if (!empty($ord['customerId']) || !empty($ord['customer_id'])) {
                         $cIdCandidate = intval($ord['customerId'] ?? $ord['customer_id']);
                         $stmt = execute_query($pdo, "SELECT id FROM customers WHERE id = ? LIMIT 1", [$cIdCandidate]);
-                        if ($row = $stmt->fetch(PDO::FETCH_ASSOC)) $customerId = $row['id'];
+                        if ($row = $stmt->fetch(PDO::FETCH_ASSOC)) {
+                            $customerId = $row['id'];
+                            $matchedByExplicitId = true;
+                        }
                     }
                     if (!$customerId && !empty($phone)) {
-                        $stmt = execute_query($pdo, "SELECT id FROM customers WHERE phone1 = ? OR phone2 = ? LIMIT 1", [$phone, $phone]);
-                        if ($row = $stmt->fetch(PDO::FETCH_ASSOC)) $customerId = $row['id'];
+                        $stmt = execute_query($pdo, "SELECT id, name, phone1, phone2, address, governorate FROM customers WHERE phone1 = ? OR phone2 = ?", [$phone, $phone]);
+                        $phoneMatches = $stmt->fetchAll(PDO::FETCH_ASSOC);
+                        if (!empty($phoneMatches)) {
+                            if ($customerName === '') {
+                                $customerId = $phoneMatches[0]['id'];
+                            } else {
+                                $targetNameNorm = mb_strtolower($customerName, 'UTF-8');
+                                foreach ($phoneMatches as $pm) {
+                                    $existingNameNorm = mb_strtolower(trim((string)($pm['name'] ?? '')), 'UTF-8');
+                                    if ($existingNameNorm === '' || $existingNameNorm === $targetNameNorm) {
+                                        $customerId = $pm['id'];
+                                        break;
+                                    }
+                                }
+                                // If phone matched an existing customer with a DIFFERENT name, do NOT reuse or overwrite them — create a new customer record below
+                            }
+                        }
                     }
                     // if still not found, try exact name match ONLY when no phone provided
                     // (do NOT match by name when a phone was provided — this avoids merging different customers who share names)
@@ -12637,22 +12717,24 @@ switch ($module) {
                         }
                         $customerId = $pdo->lastInsertId();
                     } else {
-                        // Customer exists: if a new address, governorate, name, or phone2 is provided, update customer master record
+                        // Customer exists: fill missing fields without overwriting an existing different customer name
+                        $existingCustStmt = execute_query($pdo, "SELECT name, phone2, address, governorate FROM customers WHERE id = ? LIMIT 1", [$customerId]);
+                        $existingCust = $existingCustStmt->fetch(PDO::FETCH_ASSOC) ?: [];
                         $custUpdates = [];
                         $custVals = [];
-                        if ($address !== '') {
+                        if ($address !== '' && trim((string)($existingCust['address'] ?? '')) === '') {
                             $custUpdates[] = 'address = ?';
                             $custVals[] = $address;
                         }
-                        if ($gov !== '') {
+                        if ($gov !== '' && trim((string)($existingCust['governorate'] ?? '')) === '') {
                             $custUpdates[] = 'governorate = ?';
                             $custVals[] = $gov;
                         }
-                        if ($phone2 !== '') {
+                        if ($phone2 !== '' && trim((string)($existingCust['phone2'] ?? '')) === '') {
                             $custUpdates[] = 'phone2 = ?';
                             $custVals[] = $phone2;
                         }
-                        if ($customerName !== '') {
+                        if ($customerName !== '' && ($matchedByExplicitId || trim((string)($existingCust['name'] ?? '')) === '')) {
                             $custUpdates[] = 'name = ?';
                             $custVals[] = $customerName;
                         }
@@ -15854,7 +15936,7 @@ switch ($module) {
                     "is_closed = 1",
                     "closed_at = ?",
                     "closed_by = COALESCE(closed_by, ?)",
-                    "prev_balance = ?",
+                    "prev_balance = COALESCE(prev_balance, ?)",
                     "payment_action = ?",
                     "payment_amount = ?",
                     "balance_after_payment = ?",
@@ -18028,31 +18110,9 @@ switch ($module) {
                             }
                         }
 
-                        // Reverse only actual return credits
+                        // Reverse only actual return credits from the current custody cycle
                         $repRelatedType = pick_allowed_enum($pdo, 'transactions', 'related_to_type', 'rep', ['rep','employee','none']);
-                        $returnCreditStmt = execute_query($pdo,
-                            "SELECT COALESCE(SUM(amount), 0)
-                             FROM transactions
-                             WHERE related_to_type = ? AND related_to_id = ?
-                               AND JSON_UNQUOTE(JSON_EXTRACT(CASE WHEN JSON_VALID(details) THEN details ELSE NULL END, '$.order_id')) = ?
-                               AND JSON_UNQUOTE(JSON_EXTRACT(CASE WHEN JSON_VALID(details) THEN details ELSE NULL END, '$.subtype')) IN ('partial_return', 'full_return')",
-                            [$repRelatedType, $repId, (string)$orderId]
-                        );
-                        $totalCredits = floatval($returnCreditStmt->fetchColumn() ?? 0);
-
-                        $undoDebitStmt = execute_query($pdo,
-                            "SELECT COALESCE(SUM(ABS(amount)), 0)
-                             FROM transactions
-                             WHERE related_to_type = ? AND related_to_id = ?
-                               AND JSON_UNQUOTE(JSON_EXTRACT(CASE WHEN JSON_VALID(details) THEN details ELSE NULL END, '$.order_id')) = ?
-                               AND JSON_UNQUOTE(JSON_EXTRACT(CASE WHEN JSON_VALID(details) THEN details ELSE NULL END, '$.subtype')) = 'undo_return'",
-                            [$repRelatedType, $repId, (string)$orderId]
-                        );
-                        $alreadyReversed = floatval($undoDebitStmt->fetchColumn() ?? 0);
-                        $returnCreditToReverse = max(0.0, $totalCredits - $alreadyReversed);
-                        if ($returnCreditToReverse <= 0 && floatval($jRow['returned_value'] ?? 0) > 0) {
-                            $returnCreditToReverse = floatval($jRow['returned_value']);
-                        }
+                        $returnCreditToReverse = compute_current_order_return_credit_to_reverse($pdo, $repRelatedType, $repId, $orderId, $jRow);
 
                         if ($returnCreditToReverse > 0) {
                             $txType  = pick_allowed_enum($pdo, 'transactions', 'type', 'rep_debit', ['rep_debit','rep_charge','rep_payment_out','payment_out','debit']);
@@ -18360,31 +18420,9 @@ switch ($module) {
                         )->fetch(PDO::FETCH_ASSOC);
                     }
 
-                    // Reverse the rep credit
+                    // Reverse the rep credit from the current custody cycle
                     $repRelatedType = pick_allowed_enum($pdo, 'transactions', 'related_to_type', 'rep', ['rep','employee','none']);
-                    $returnCreditStmt = execute_query($pdo,
-                        "SELECT COALESCE(SUM(amount), 0)
-                         FROM transactions
-                         WHERE related_to_type = ? AND related_to_id = ?
-                           AND JSON_UNQUOTE(JSON_EXTRACT(CASE WHEN JSON_VALID(details) THEN details ELSE NULL END, '$.order_id')) = ?
-                           AND JSON_UNQUOTE(JSON_EXTRACT(CASE WHEN JSON_VALID(details) THEN details ELSE NULL END, '$.subtype')) IN ('partial_return', 'full_return')",
-                        [$repRelatedType, $repId, (string)$orderId]
-                    );
-                    $totalCredits = floatval($returnCreditStmt->fetchColumn() ?? 0);
-
-                    $undoDebitStmt = execute_query($pdo,
-                        "SELECT COALESCE(SUM(ABS(amount)), 0)
-                         FROM transactions
-                         WHERE related_to_type = ? AND related_to_id = ?
-                           AND JSON_UNQUOTE(JSON_EXTRACT(CASE WHEN JSON_VALID(details) THEN details ELSE NULL END, '$.order_id')) = ?
-                           AND JSON_UNQUOTE(JSON_EXTRACT(CASE WHEN JSON_VALID(details) THEN details ELSE NULL END, '$.subtype')) = 'undo_return'",
-                        [$repRelatedType, $repId, (string)$orderId]
-                    );
-                    $alreadyReversed = floatval($undoDebitStmt->fetchColumn() ?? 0);
-                    $returnCreditToReverse = max(0.0, $totalCredits - $alreadyReversed);
-                    if ($returnCreditToReverse <= 0 && floatval($jRow['returned_value'] ?? 0) > 0) {
-                        $returnCreditToReverse = floatval($jRow['returned_value']);
-                    }
+                    $returnCreditToReverse = compute_current_order_return_credit_to_reverse($pdo, $repRelatedType, $repId, $orderId, $jRow);
 
                     if ($returnCreditToReverse > 0) {
                         $txType  = pick_allowed_enum($pdo, 'transactions', 'type', 'rep_debit', ['rep_debit','rep_charge','rep_payment_out','payment_out','debit']);
@@ -18499,28 +18537,42 @@ switch ($module) {
             if (!empty($orders)) {
                 $inOids = implode(',', array_map('intval', $orders));
                 $conflictRows = execute_query($pdo, "
-                    SELECT rjo.order_id, rjo.rep_id, COALESCE(u.name, CONCAT('مندوب #', rjo.rep_id)) as rep_name 
+                    SELECT rjo.order_id,
+                           COALESCE(NULLIF(o.order_number, ''), CAST(o.id AS CHAR)) as display_order_number,
+                           o.status as order_status,
+                           o.rep_id as order_rep_id,
+                           rjo.rep_id,
+                           rdj.daily_code,
+                           COALESCE(u.name, CONCAT('مندوب #', rjo.rep_id)) as rep_name 
                     FROM rep_journal_orders rjo
                     INNER JOIN rep_daily_journal rdj ON rdj.id = rjo.journal_id
+                    INNER JOIN orders o ON o.id = rjo.order_id
                     LEFT JOIN users u ON u.id = rjo.rep_id
                     WHERE rjo.order_id IN ($inOids) 
                       AND rjo.rep_id != ? 
                       AND rdj.is_closed = 0
+                      AND (
+                          o.status IN ('with_rep', 'in_delivery', 'delivered', 'partial', 'partial_return', 'returned_with_rep')
+                          OR (o.rep_id IS NOT NULL AND o.rep_id != 0 AND o.rep_id != ?)
+                      )
                     LIMIT 1
-                ", [$repId])->fetch(PDO::FETCH_ASSOC);
+                ", [$repId, $repId])->fetch(PDO::FETCH_ASSOC);
 
                 if ($conflictRows) {
+                    $dispNum = $conflictRows['display_order_number'] ?: $conflictRows['order_id'];
+                    $dCode = !empty($conflictRows['daily_code']) ? " (كود اليومية: {$conflictRows['daily_code']})" : '';
                     http_response_code(400);
-                    echo json_encode(['success' => false, 'message' => "الأوردر رقم #{$conflictRows['order_id']} مسجل حالياً مع مندوب آخر ({$conflictRows['rep_name']}) في يومية مفتوحة."]);
+                    echo json_encode(['success' => false, 'message' => "الأوردر رقم #{$dispNum} مسجل حالياً مع مندوب آخر ({$conflictRows['rep_name']}) في يومية مفتوحة{$dCode}."]);
                     break;
                 }
 
                 $alreadyInCustodyOrDelivered = execute_query($pdo,
-                    "SELECT id, status FROM orders WHERE id IN ($inOids) AND status IN ('with_rep', 'in_delivery', 'delivered', 'partial', 'partial_return', 'returned_with_rep') LIMIT 1"
+                    "SELECT id, COALESCE(NULLIF(order_number, ''), CAST(id AS CHAR)) as display_order_number, status FROM orders WHERE id IN ($inOids) AND status IN ('with_rep', 'in_delivery', 'delivered', 'partial', 'partial_return', 'returned_with_rep') LIMIT 1"
                 )->fetch(PDO::FETCH_ASSOC);
                 if ($alreadyInCustodyOrDelivered) {
+                    $dispNum = $alreadyInCustodyOrDelivered['display_order_number'] ?: $alreadyInCustodyOrDelivered['id'];
                     http_response_code(400);
-                    echo json_encode(['success' => false, 'message' => "الأوردر رقم #{$alreadyInCustodyOrDelivered['id']} حالته بالفعل ({$alreadyInCustodyOrDelivered['status']}) ولا يمكن إعادة تسليمه في يومية جديدة."]);
+                    echo json_encode(['success' => false, 'message' => "الأوردر رقم #{$dispNum} حالته بالفعل ({$alreadyInCustodyOrDelivered['status']}) ولا يمكن إعادة تسليمه في يومية جديدة."]);
                     break;
                 }
             }
@@ -22152,43 +22204,119 @@ switch ($module) {
                 $stmt = execute_query($pdo, $sql, $params);
                 $rawJournals = $stmt->fetchAll(PDO::FETCH_ASSOC);
 
-                $repFinesMap = [];
-                $repIncentivesMap = [];
-                $repLiveBalanceMap = [];
-                if (table_exists($pdo, 'transactions')) {
+                $repTxMap = [];
+                $repIdsInJournals = array_values(array_unique(array_filter(array_map(function($jr) {
+                    return intval($jr['rep_id'] ?? 0);
+                }, $rawJournals))));
+
+                if (!empty($repIdsInJournals) && table_exists($pdo, 'transactions')) {
                     $repRelType = pick_allowed_enum($pdo, 'transactions', 'related_to_type', 'rep', ['rep', 'employee', 'none']);
-                    $txParams = [$repRelType, $start . ' 00:00:00', $end . ' 23:59:59'];
-                    $txSql = "
-                        SELECT t.related_to_id as rep_id, t.type, t.amount, t.details
-                        FROM transactions t
-                        WHERE t.related_to_type = ? AND t.transaction_date BETWEEN ? AND ?
-                    ";
-                    $txStmt = execute_query($pdo, $txSql, $txParams);
+                    $inRepsSql = implode(',', $repIdsInJournals);
+                    $txStmt = execute_query(
+                        $pdo,
+                        "SELECT id, related_to_id AS rep_id, type, amount, transaction_date, details
+                         FROM transactions
+                         WHERE related_to_type IN (?, 'employee')
+                           AND related_to_id IN ($inRepsSql)
+                         ORDER BY transaction_date ASC, id ASC",
+                        [$repRelType]
+                    );
                     while ($tx = $txStmt->fetch(PDO::FETCH_ASSOC)) {
                         $rId = intval($tx['rep_id'] ?? 0);
                         if ($rId <= 0) continue;
+                        $repTxMap[$rId][] = $tx;
+                    }
+                }
+
+                // Helper: compute opening balance before journal $j started, start-of-day payments,
+                // closing balance at cutoff, and fines/incentives within a time window from transactions.
+                $computeJournalMetricsFromTx = function($rId, $j, $cutoffDateTime) use (&$repTxMap) {
+                    $txList = $repTxMap[$rId] ?? [];
+                    $jCreatedAt = !empty($j['created_at']) ? $j['created_at'] : ($j['journal_date'] . ' 00:00:00');
+                    $jCreatedTs = strtotime($jCreatedAt);
+                    $cutoffTs = strtotime($cutoffDateTime);
+
+                    $openingTxIds = [];
+                    $startPaidCollected = 0.0;
+                    $startPaidToRep = 0.0;
+
+                    foreach ($txList as $tx) {
+                        $txTs = strtotime($tx['transaction_date'] ?? '');
+                        if (abs($txTs - $jCreatedTs) > 15) continue;
+                        $det = json_decode($tx['details'] ?? '{}', true) ?: [];
+                        $ctx = strtolower(trim((string)($det['context'] ?? '')));
+                        $act = strtolower(trim((string)($det['action'] ?? '')));
+                        $amt = floatval($tx['amount'] ?? 0);
+                        if ($ctx === 'start_daily' || $act === 'startdaily') {
+                            $openingTxIds[intval($tx['id'])] = true;
+                            if ($amt > 0) $startPaidCollected += $amt;
+                            elseif ($amt < 0) $startPaidToRep += abs($amt);
+                        } elseif (in_array(strtolower((string)$tx['type']), ['rep_assignment', 'sale', 'rep_settlement'], true) && !empty($det['orders']) && $amt < 0) {
+                            $openingTxIds[intval($tx['id'])] = true;
+                        }
+                    }
+
+                    $minOpeningTxId = !empty($openingTxIds) ? min(array_keys($openingTxIds)) : 0;
+                    $actualPrevBal = 0.0;
+                    $balAtCutoff = 0.0;
+
+                    foreach ($txList as $tx) {
+                        $txId = intval($tx['id']);
+                        $txTs = strtotime($tx['transaction_date'] ?? '');
+                        $amt = floatval($tx['amount'] ?? 0);
+
+                        if ($txTs <= $cutoffTs) {
+                            $balAtCutoff += $amt;
+                        }
+
+                        if ($minOpeningTxId > 0) {
+                            if ($txId < $minOpeningTxId && $txTs <= $jCreatedTs + 15) {
+                                $actualPrevBal += $amt;
+                            }
+                        } else {
+                            if ($txTs < $jCreatedTs) {
+                                $actualPrevBal += $amt;
+                            }
+                        }
+                    }
+
+                    // Fallback to journal columns if no start_daily tx was found and journal is still open
+                    if ($startPaidCollected == 0.0 && $startPaidToRep == 0.0 && intval($j['is_closed'] ?? 0) === 0) {
+                        $pAct = strtolower(trim($j['payment_action'] ?? ''));
+                        $pAmt = abs(floatval($j['payment_amount'] ?? 0));
+                        if ($pAct === 'collect') $startPaidCollected = $pAmt;
+                        elseif ($pAct === 'pay') $startPaidToRep = $pAmt;
+                    }
+
+                    return [
+                        'prev_balance' => !empty($txList) ? $actualPrevBal : floatval($j['prev_balance'] ?? 0),
+                        'start_paid_collected' => $startPaidCollected,
+                        'start_paid_to_rep' => $startPaidToRep,
+                        'bal_at_cutoff' => !empty($txList) ? $balAtCutoff : floatval($j['closing_amount'] ?? ($j['balance_after_payment'] ?? 0)),
+                        'created_at' => $jCreatedAt,
+                    ];
+                };
+
+                $computeFinesIncentivesInWindow = function($rId, $fromDt, $toDt) use (&$repTxMap) {
+                    $txList = $repTxMap[$rId] ?? [];
+                    $fromTs = strtotime($fromDt);
+                    $toTs = strtotime($toDt);
+                    $fines = 0.0;
+                    $incentives = 0.0;
+                    foreach ($txList as $tx) {
+                        $txTs = strtotime($tx['transaction_date'] ?? '');
+                        if ($txTs < $fromTs || $txTs > $toTs) continue;
                         $det = json_decode($tx['details'] ?? '{}', true) ?: [];
                         $sub = strtolower($det['subtype'] ?? ($det['type'] ?? ''));
                         $amt = abs(floatval($tx['amount'] ?? 0));
                         if (strpos($sub, 'fine') !== false || strpos($sub, 'penalty') !== false || strpos($sub, 'غرام') !== false) {
-                            $repFinesMap[$rId] = ($repFinesMap[$rId] ?? 0) + $amt;
+                            $fines += $amt;
                         } elseif (strpos($sub, 'bonus') !== false || strpos($sub, 'incentive') !== false || strpos($sub, 'حافز') !== false) {
-                            $repIncentivesMap[$rId] = ($repIncentivesMap[$rId] ?? 0) + $amt;
+                            $incentives += $amt;
                         }
                     }
-
-                    $balStmt = execute_query(
-                        $pdo,
-                        "SELECT related_to_id AS rep_id, COALESCE(SUM(amount), 0) AS bal
-                         FROM transactions
-                         WHERE related_to_type = ?
-                         GROUP BY related_to_id",
-                        [$repRelType]
-                    );
-                    while ($bRow = $balStmt->fetch(PDO::FETCH_ASSOC)) {
-                        $repLiveBalanceMap[intval($bRow['rep_id'])] = floatval($bRow['bal']);
-                    }
-                }
+                    return [$fines, $incentives];
+                };
 
                 $processedRows = [];
 
@@ -22211,7 +22339,11 @@ switch ($module) {
                         $oldOrdersCount = intval($firstJ['opening_orders_count'] ?? 0);
                         $oldPiecesCount = intval($firstJ['opening_pieces_count'] ?? 0);
                         $oldOrdersVal   = floatval($firstJ['old_orders_value'] ?? 0);
-                        $prevBalance    = floatval($firstJ['prev_balance'] ?? 0);
+
+                        $lastIsClosed = intval($lastJ['is_closed'] ?? 0) === 1;
+                        $periodCutoff = ($lastIsClosed && !empty($lastJ['closed_at'])) ? $lastJ['closed_at'] : ($end . ' 23:59:59');
+                        $firstMetrics = $computeJournalMetricsFromTx($rId, $firstJ, $periodCutoff);
+                        $prevBalance  = $firstMetrics['prev_balance'];
 
                         $newOrdersCount = 0;
                         $newPiecesCount = 0;
@@ -22233,19 +22365,22 @@ switch ($module) {
                         $closePaid       = 0.0;
 
                         foreach ($journals as $j) {
+                            $jClosed = intval($j['is_closed'] ?? 0) === 1;
+                            $jCutoff = ($jClosed && !empty($j['closed_at'])) ? $j['closed_at'] : ($end . ' 23:59:59');
+                            $jMetrics = $computeJournalMetricsFromTx($rId, $j, $jCutoff);
+
                             $newOrdersCount += intval($j['orders_assigned_count'] ?? 0);
                             $newPiecesCount += intval($j['pieces_assigned_count'] ?? 0);
                             $newOrdersVal   += floatval($j['assigned_value'] ?? 0);
 
+                            $paidCollected += $jMetrics['start_paid_collected'];
+                            $paidToRep     += $jMetrics['start_paid_to_rep'];
+
                             $pAct = strtolower(trim($j['payment_action'] ?? ''));
                             $pAmt = abs(floatval($j['payment_amount'] ?? 0));
-                            $jClosed = intval($j['is_closed'] ?? 0) === 1;
                             if ($jClosed) {
                                 if ($pAct === 'collect') $closeCollected += $pAmt;
                                 elseif ($pAct === 'pay') $closePaid += $pAmt;
-                            } else {
-                                if ($pAct === 'collect') $paidCollected += $pAmt;
-                                elseif ($pAct === 'pay') $paidToRep += $pAmt;
                             }
 
                             $deliveredOrders += intval($j['orders_delivered_count'] ?? 0);
@@ -22267,21 +22402,13 @@ switch ($module) {
                         $totalPiecesCount = $oldPiecesCount + $newPiecesCount;
                         $totalOrdersVal   = $oldOrdersVal + $newOrdersVal;
 
-                        $startNetBalance = floatval($firstJ['final_before_payment'] ?? ($prevBalance - $newOrdersVal)) + $paidCollected - $paidToRep;
+                        $startNetBalance = $prevBalance - $newOrdersVal + $paidCollected - $paidToRep;
 
-                        $fines = floatval($repFinesMap[$rId] ?? 0);
-                        $incentives = floatval($repIncentivesMap[$rId] ?? 0);
+                        list($fines, $incentives) = $computeFinesIncentivesInWindow($rId, $start . ' 00:00:00', $end . ' 23:59:59');
 
-                        $lastIsClosed = intval($lastJ['is_closed'] ?? 0) === 1;
-                        $finalClosingBal = $lastIsClosed
-                            ? floatval($lastJ['closing_amount'] ?? ($lastJ['balance_after_payment'] ?? 0))
-                            : floatval($repLiveBalanceMap[$rId] ?? ($lastJ['balance_after_payment'] ?? 0));
-
-                        $lastPrevBal = floatval($lastJ['prev_balance'] ?? $prevBalance);
-                        $debtBeforeClose = $lastIsClosed
-                            ? ($lastPrevBal < 0 ? abs($lastPrevBal) : 0.0)
-                            : ($finalClosingBal < 0 ? abs($finalClosingBal) : 0.0);
-                        $beforeReturns = $debtBeforeClose + $returnedVal + $interimPayments;
+                        $finalClosingBal = $firstMetrics['bal_at_cutoff'];
+                        $balBeforeClose  = $finalClosingBal - $closeCollected + $closePaid;
+                        $beforeReturns   = max(0.0, $returnedVal + $interimPayments - $balBeforeClose);
 
                         $processedRows[] = [
                             'seq'                     => $seq++,
@@ -22331,7 +22458,6 @@ switch ($module) {
                         $oldOrdersCount = intval($j['opening_orders_count'] ?? 0);
                         $oldPiecesCount = intval($j['opening_pieces_count'] ?? 0);
                         $oldOrdersVal   = floatval($j['old_orders_value'] ?? 0);
-                        $prevBalance    = floatval($j['prev_balance'] ?? 0);
 
                         $newOrdersCount = intval($j['orders_assigned_count'] ?? 0);
                         $newPiecesCount = intval($j['pieces_assigned_count'] ?? 0);
@@ -22342,11 +22468,13 @@ switch ($module) {
                         $totalOrdersVal   = floatval($j['total_orders_value'] ?? ($oldOrdersVal + $newOrdersVal));
 
                         $jClosed = intval($j['is_closed'] ?? 0) === 1;
-                        $pAct = strtolower(trim($j['payment_action'] ?? ''));
-                        $pAmt = abs(floatval($j['payment_amount'] ?? 0));
-                        $paidCollected = (!$jClosed && $pAct === 'collect') ? $pAmt : 0.0;
-                        $paidToRep = (!$jClosed && $pAct === 'pay') ? $pAmt : 0.0;
-                        $startNetBal = floatval($j['final_before_payment'] ?? ($prevBalance - $newOrdersVal)) + $paidCollected - $paidToRep;
+                        $jCutoff = ($jClosed && !empty($j['closed_at'])) ? $j['closed_at'] : ($end . ' 23:59:59');
+                        $jMetrics = $computeJournalMetricsFromTx($rId, $j, $jCutoff);
+
+                        $prevBalance   = $jMetrics['prev_balance'];
+                        $paidCollected = $jMetrics['start_paid_collected'];
+                        $paidToRep     = $jMetrics['start_paid_to_rep'];
+                        $startNetBal   = $prevBalance - $newOrdersVal + $paidCollected - $paidToRep;
 
                         $deliveredOrders = intval($j['orders_delivered_count'] ?? 0);
                         $deliveredPieces = intval($j['pieces_delivered'] ?? 0);
@@ -22362,19 +22490,16 @@ switch ($module) {
 
                         $interimPayments = floatval($j['interim_payment_amount'] ?? 0);
 
-                        $fines = floatval($repFinesMap[$rId] ?? 0);
-                        $incentives = floatval($repIncentivesMap[$rId] ?? 0);
+                        list($fines, $incentives) = $computeFinesIncentivesInWindow($rId, $jMetrics['created_at'], $jCutoff);
 
+                        $pAct = strtolower(trim($j['payment_action'] ?? ''));
+                        $pAmt = abs(floatval($j['payment_amount'] ?? 0));
                         $closeCollected = ($jClosed && $pAct === 'collect') ? $pAmt : 0.0;
                         $closePaid = ($jClosed && $pAct === 'pay') ? $pAmt : 0.0;
-                        $finalClosingBal = $jClosed
-                            ? floatval($j['closing_amount'] ?? ($j['balance_after_payment'] ?? 0))
-                            : floatval($repLiveBalanceMap[$rId] ?? ($j['balance_after_payment'] ?? 0));
 
-                        $debtBeforeClose = $jClosed
-                            ? ($prevBalance < 0 ? abs($prevBalance) : 0.0)
-                            : ($finalClosingBal < 0 ? abs($finalClosingBal) : 0.0);
-                        $beforeReturns = $debtBeforeClose + $returnedVal + $interimPayments;
+                        $finalClosingBal = $jMetrics['bal_at_cutoff'];
+                        $balBeforeClose  = $finalClosingBal - $closeCollected + $closePaid;
+                        $beforeReturns   = max(0.0, $returnedVal + $interimPayments - $balBeforeClose);
 
                         $processedRows[] = [
                             'seq'                     => $seq++,

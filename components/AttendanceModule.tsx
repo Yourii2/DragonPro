@@ -120,6 +120,7 @@ const AttendanceModule: React.FC<AttendanceModuleProps> = ({ initialTab }) => {
   const [hikDeviceOnline, setHikDeviceOnline] = useState<boolean | null>(null);
   const [hikDeviceUsers, setHikDeviceUsers] = useState<any[]>([]);
   const [hikUsersLoading, setHikUsersLoading] = useState(false);
+  const [hikAutoMatchLoading, setHikAutoMatchLoading] = useState(false);
   const [hikPushLoading, setHikPushLoading] = useState(false);
   const [hikPushAllLoading, setHikPushAllLoading] = useState(false);
   const [hikExpandedUser, setHikExpandedUser] = useState<string | null>(null);
@@ -181,7 +182,8 @@ const AttendanceModule: React.FC<AttendanceModuleProps> = ({ initialTab }) => {
     fetchAll();
   }, []);
 
-  // -- Auto Sync Logic (15 min) --
+  // -- Auto Sync Logic (on mount + every 15 min) --
+  const didInitialAutoPullRef = useRef(false);
   useEffect(() => {
     const pullAllDevices = async () => {
       // Get all enabled devices that support pulling
@@ -214,6 +216,11 @@ const AttendanceModule: React.FC<AttendanceModuleProps> = ({ initialTab }) => {
         });
       } catch (e) {}
     };
+
+    if (!didInitialAutoPullRef.current && devices.some(d => d.enabled && (d.driver === 'hikvision_isapi' || d.driver === 'http_json_pull'))) {
+      didInitialAutoPullRef.current = true;
+      pullAllDevices();
+    }
 
     const interval = setInterval(pullAllDevices, 15 * 60 * 1000); // 15 minutes
     return () => clearInterval(interval);
@@ -738,6 +745,110 @@ const AttendanceModule: React.FC<AttendanceModuleProps> = ({ initialTab }) => {
       Swal.fire('خطأ', 'تعذر سحب المستخدمين.', 'error');
     }
     finally { setHikUsersLoading(false); }
+  };
+
+  const normalizeArabicName = (val: string) => {
+    return String(val || '')
+      .trim()
+      .toLowerCase()
+      .replace(/[أإآ]/g, 'ا')
+      .replace(/ى/g, 'ي')
+      .replace(/ة/g, 'ه')
+      .replace(/[\u064B-\u065F]/g, '')
+      .replace(/\s+/g, ' ');
+  };
+
+  const handleHikMapUser = async (deviceUserId: string, employeeIdStr: string) => {
+    if (!hikDeviceId || !deviceUserId || !employeeIdStr) return;
+    const empId = Number(employeeIdStr);
+    const empObj = employees.find(e => Number(e.id) === empId);
+    try {
+      const res = await fetch(`${API_BASE_PATH}/api.php?module=attendance_device_users&action=setForEmployee`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          device_id: Number(hikDeviceId),
+          employee_id: empId,
+          device_user_id: String(deviceUserId)
+        })
+      });
+      const data = await res.json();
+      if (data.success) {
+        setHikDeviceUsers(prev => prev.map(u =>
+          String(u.employeeNo) === String(deviceUserId)
+            ? { ...u, is_mapped: true, db_employee: { employee_id: empId, employee_name: empObj?.name || `#${empId}` } }
+            : u
+        ));
+        fetchAll();
+      } else {
+        Swal.fire('خطأ', data.message || 'تعذر ربط الموظف.', 'error');
+      }
+    } catch {
+      Swal.fire('خطأ', 'تعذر الاتصال بالخادم.', 'error');
+    }
+  };
+
+  const handleHikAutoMatchByName = async () => {
+    if (!hikDeviceId || hikDeviceUsers.length === 0) return;
+    const unmapped = hikDeviceUsers.filter((u: any) => !u.is_mapped && String(u.name || '').trim() !== '');
+    if (unmapped.length === 0) {
+      Swal.fire('تنبيه', 'جميع المستخدمين ذوي الأسماء مربوطون بالفعل.', 'info');
+      return;
+    }
+
+    const empByNormName = new Map<string, any>();
+    for (const emp of employees) {
+      const norm = normalizeArabicName(emp.name || '');
+      if (norm && !empByNormName.has(norm)) {
+        empByNormName.set(norm, emp);
+      }
+    }
+
+    setHikAutoMatchLoading(true);
+    let matchedCount = 0;
+    const matchedPairs: { employeeNo: string; employee_id: number; employee_name: string }[] = [];
+
+    try {
+      for (const u of unmapped) {
+        const normU = normalizeArabicName(u.name || '');
+        const emp = empByNormName.get(normU);
+        if (!emp) continue;
+        const res = await fetch(`${API_BASE_PATH}/api.php?module=attendance_device_users&action=setForEmployee`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            device_id: Number(hikDeviceId),
+            employee_id: Number(emp.id),
+            device_user_id: String(u.employeeNo)
+          })
+        });
+        const data = await res.json();
+        if (data?.success) {
+          matchedCount++;
+          matchedPairs.push({
+            employeeNo: String(u.employeeNo),
+            employee_id: Number(emp.id),
+            employee_name: emp.name
+          });
+        }
+      }
+
+      if (matchedCount > 0) {
+        const matchMap = new Map(matchedPairs.map(m => [m.employeeNo, m]));
+        setHikDeviceUsers(prev => prev.map(u => {
+          const m = matchMap.get(String(u.employeeNo));
+          return m ? { ...u, is_mapped: true, db_employee: { employee_id: m.employee_id, employee_name: m.employee_name } } : u;
+        }));
+        fetchAll();
+        Swal.fire('تم الربط التلقائي', `تم ربط ${matchedCount} موظف تلقائياً بتطابق الاسم (وربط بصماتهم المسحوبة).`, 'success');
+      } else {
+        Swal.fire('تنبيه', 'لم يتم العثور على أسماء متطابقة بين الجهاز والموظفين غير المربوطين. يمكنك الربط يدوياً من القائمة في الجدول.', 'info');
+      }
+    } catch {
+      Swal.fire('خطأ', 'حدث خطأ أثناء الربط التلقائي.', 'error');
+    } finally {
+      setHikAutoMatchLoading(false);
+    }
   };
 
   const handleHikPushAll = async () => {
@@ -1449,6 +1560,16 @@ const AttendanceModule: React.FC<AttendanceModuleProps> = ({ initialTab }) => {
                 <Send size={13} className={hikPushAllLoading ? 'animate-spin' : ''} />
                 {hikPushAllLoading ? 'جارٍ الرفع...' : 'رفع كل الموظفين للجهاز'}
               </button>
+              {hikDeviceUsers.some((u: any) => !u.is_mapped) && (
+                <button
+                  className="px-4 py-2 rounded-xl bg-indigo-600 text-white text-xs font-black flex items-center gap-2"
+                  onClick={handleHikAutoMatchByName}
+                  disabled={hikAutoMatchLoading || !hikDeviceId}
+                >
+                  <CheckCircle size={13} className={hikAutoMatchLoading ? 'animate-spin' : ''} />
+                  {hikAutoMatchLoading ? 'جارٍ المطابقة...' : 'ربط تلقائي بالاسم'}
+                </button>
+              )}
             </div>
 
             {hikDeviceUsers.length > 0 && (
@@ -1470,10 +1591,25 @@ const AttendanceModule: React.FC<AttendanceModuleProps> = ({ initialTab }) => {
                         <td className="px-3 py-2">{u.name || '—'}</td>
                         <td className="px-3 py-2">{u.userType}</td>
                         <td className="px-3 py-2">
-                          {u.is_mapped
-                            ? <span className="inline-flex items-center gap-1 text-emerald-600 font-bold"><CheckCircle size={12}/> {u.db_employee?.employee_name}</span>
-                            : <span className="text-orange-500 flex items-center gap-1"><AlertCircle size={12}/> غير مربوط</span>
-                          }
+                          <div className="flex flex-wrap items-center gap-2">
+                            {u.is_mapped ? (
+                              <span className="inline-flex items-center gap-1 text-emerald-600 font-bold"><CheckCircle size={12}/> {u.db_employee?.employee_name}</span>
+                            ) : (
+                              <span className="text-orange-500 flex items-center gap-1"><AlertCircle size={12}/> غير مربوط</span>
+                            )}
+                            <select
+                              className="px-2 py-1 rounded-lg border border-slate-300 dark:border-slate-600 bg-white dark:bg-slate-800 text-xs"
+                              value={u.db_employee?.employee_id ? String(u.db_employee.employee_id) : ''}
+                              onChange={e => {
+                                if (e.target.value) handleHikMapUser(String(u.employeeNo), e.target.value);
+                              }}
+                            >
+                              <option value="">{u.is_mapped ? 'تغيير الموظف...' : 'اختر الموظف للربط...'}</option>
+                              {employees.map(emp => (
+                                <option key={emp.id} value={String(emp.id)}>{emp.name}</option>
+                              ))}
+                            </select>
+                          </div>
                         </td>
                         <td className="px-3 py-2">
                           <button

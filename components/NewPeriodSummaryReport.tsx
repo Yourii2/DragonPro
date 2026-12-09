@@ -491,7 +491,7 @@ const NewPeriodSummaryReport: React.FC = () => {
         cell.value = val || 0;
 
         let fill = C_TOTALS_BLU;
-        if ([5, 14, 24, 30].includes(idx)) {
+        if ([3, 12, 22, 28].includes(idx)) {
           fill = C_GREEN;
         }
 
@@ -883,7 +883,7 @@ const NewPeriodSummaryReport: React.FC = () => {
 
                     {/* 6: رصيد سابق */}
                     <td className="border border-black py-1.5 px-2 bg-emerald-50 dark:bg-emerald-950/20 font-black text-emerald-800 dark:text-emerald-300">
-                      {fmtCurrency(r.prev_balance)}
+                      {fmtSignedCurrency(r.prev_balance)}
                     </td>
 
                     {/* 7-9: أوردرات اليوم */}
@@ -904,7 +904,7 @@ const NewPeriodSummaryReport: React.FC = () => {
 
                     {/* 15: صافي رصيد البدء */}
                     <td className="border border-black py-1.5 px-2 bg-emerald-50 dark:bg-emerald-950/30 font-black text-emerald-900 dark:text-emerald-200">
-                      {fmtCurrency(r.start_net_balance)}
+                      {fmtSignedCurrency(r.start_net_balance)}
                     </td>
 
                     {/* 16-18: تسليمات */}
@@ -961,7 +961,7 @@ const NewPeriodSummaryReport: React.FC = () => {
                   <td className="border border-black py-2 px-1">{fmtCurrency(reportTotals.old_orders_value)}</td>
 
                   {/* 6: رصيد سابق */}
-                  <td className="border border-black py-2 px-2 bg-[#00B050] text-white font-black">{fmtCurrency(reportTotals.prev_balance)}</td>
+                  <td className="border border-black py-2 px-2 bg-[#00B050] text-white font-black">{fmtSignedCurrency(reportTotals.prev_balance)}</td>
 
                   {/* 7-9 */}
                   <td className="border border-black py-2 px-1">{reportTotals.new_orders_count || '0'}</td>
@@ -978,7 +978,7 @@ const NewPeriodSummaryReport: React.FC = () => {
                   <td className="border border-black py-2 px-1">{fmtCurrency(reportTotals.paid_to_rep)}</td>
 
                   {/* 15: صافي البدء */}
-                  <td className="border border-black py-2 px-2 bg-[#00B050] text-white font-black">{fmtCurrency(reportTotals.start_net_balance)}</td>
+                  <td className="border border-black py-2 px-2 bg-[#00B050] text-white font-black">{fmtSignedCurrency(reportTotals.start_net_balance)}</td>
 
                   {/* 16-18: تسليمات */}
                   <td className="border border-black py-2 px-1">{reportTotals.delivered_orders_count || '0'}</td>
@@ -1011,7 +1011,7 @@ const NewPeriodSummaryReport: React.FC = () => {
 
                   {/* 31: الرصيد الختامي */}
                   <td className="border border-black py-2.5 px-3 bg-[#00B050] text-white font-black text-sm">
-                    {fmtCurrency(reportTotals.final_closing_balance)}
+                    {fmtSignedCurrency(reportTotals.final_closing_balance)}
                   </td>
                 </tr>
               )}
