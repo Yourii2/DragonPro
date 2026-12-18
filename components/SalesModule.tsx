@@ -2917,7 +2917,7 @@ const OrdersModule: React.FC<OrdersModuleProps> = ({ initialView }) => {
       {view === 'manage-orders' && (
         <div className="space-y-4">
           {/* Toolbar */}
-          <div className="bg-white dark:bg-slate-800 p-4 rounded-3xl shadow-sm border border-slate-200 dark:border-slate-700 flex flex-col md:flex-row items-center justify-between gap-4">
+          <div className="md:sticky md:top-0 z-30 bg-white/95 dark:bg-slate-800/95 backdrop-blur-md p-4 rounded-3xl shadow-md border border-slate-200 dark:border-slate-700 flex flex-col md:flex-row flex-wrap items-center justify-between gap-4">
             <div className="relative flex-1 w-full md:max-w-md">
               <Search className="absolute right-4 top-1/2 -translate-y-1/2 text-slate-400 w-4 h-4" />
               <input
@@ -2929,7 +2929,7 @@ const OrdersModule: React.FC<OrdersModuleProps> = ({ initialView }) => {
               />
             </div>
 
-            <div className="flex items-center gap-3 w-full md:w-auto">
+            <div className="flex flex-wrap items-center gap-3 w-full md:w-auto">
               <CustomSelect
                 value={statusFilter}
                 onChange={v => setStatusFilter(v)}
@@ -3187,6 +3187,33 @@ const OrdersModule: React.FC<OrdersModuleProps> = ({ initialView }) => {
                 </div>
               )}
             </>
+          )}
+          {/* Mobile Floating Print Bar */}
+          {selectedOrders.length > 0 && (
+            <div className="md:hidden fixed bottom-4 inset-x-4 z-40 bg-white/95 dark:bg-slate-900/95 backdrop-blur-md border border-blue-200 dark:border-blue-800 shadow-2xl rounded-2xl p-3 flex items-center justify-between gap-2">
+              <button
+                type="button"
+                onClick={() => setSelectedOrders([])}
+                className="px-3 py-2.5 rounded-xl bg-slate-100 dark:bg-slate-800 text-slate-600 dark:text-slate-300 text-xs font-bold shrink-0"
+              >
+                إلغاء ({selectedOrders.length})
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  const targetOrders = orders.filter(o => selectedOrders.includes(o.id));
+                  if (!targetOrders.length) {
+                    Swal.fire('تنبيه', 'لا توجد أوردرات محددة للطباعة.', 'info');
+                    return;
+                  }
+                  handlePrint(targetOrders);
+                }}
+                className="flex-1 flex items-center justify-center gap-2 bg-blue-600 hover:bg-blue-700 text-white px-4 py-2.5 rounded-xl text-xs font-bold shadow-lg shadow-blue-200 dark:shadow-none transition-all"
+              >
+                <Printer size={16} />
+                طباعة المحدد ({selectedOrders.length})
+              </button>
+            </div>
           )}
         </div>
       )}

@@ -4,6 +4,7 @@ import { API_BASE_PATH } from '../services/apiConfig';
 import { User, Wallet, PackageCheck, PackageX, CheckCircle2, RefreshCw, Eye, LayoutGrid, List, ArrowUp, ArrowDown, ArrowLeft, ArrowRight, Loader2, Receipt, Plus, Trash2, Banknote, Search, X, Filter } from 'lucide-react';
 import CustomSelect from './CustomSelect';
 import { formatLocalDate } from '../services/dateUtils';
+import { cleanBarcode, isOrderMatchingBarcode } from '../services/barcodeUtils';
 
 // --- Helpers ---
 const toNum = (v: any) => {
@@ -392,6 +393,9 @@ const SalesDailyClose: React.FC = () => {
   const [activeOrdersSortOrder, setActiveOrdersSortOrder] = useState<'asc' | 'desc'>('desc');
   const [deferredOrdersViewMode, setDeferredOrdersViewMode] = useState<'list' | 'card'>('card');
   const [deferredOrdersSortOrder, setDeferredOrdersSortOrder] = useState<'asc' | 'desc'>('desc');
+  const [deferredBarcodeInput, setDeferredBarcodeInput] = useState<string>('');
+  const [deferredScanBusy, setDeferredScanBusy] = useState<boolean>(false);
+  const deferredBarcodeRef = useRef<HTMLInputElement | null>(null);
 
   // Sorted Lists
   const activeOrdersSorted = useMemo(() => {
@@ -957,6 +961,73 @@ const SalesDailyClose: React.FC = () => {
       Swal.fire('خطأ', 'فشل نقل الاوردر.', 'error');
     } finally {
       setLoading(false);
+    }
+  };
+
+  const handleDeferredBarcodeScan = async () => {
+    const code = cleanBarcode(deferredBarcodeInput);
+    if (!code) return;
+    if (!selectedRepId) {
+      Swal.fire({ toast: true, position: 'top-end', icon: 'warning', title: 'اختر المندوب أولاً', showConfirmButton: false, timer: 1800 });
+      return;
+    }
+
+    const matchesOrder = (o: any) =>
+      isOrderMatchingBarcode(o, code) ||
+      (o?.barcode && cleanBarcode(o.barcode).toLowerCase() === code.toLowerCase());
+
+    const foundActive = activeOrders.find(matchesOrder);
+    if (!foundActive) {
+      const alreadyDeferred = deferredOrders.find(matchesOrder);
+      if (alreadyDeferred) {
+        Swal.fire({
+          toast: true,
+          position: 'top-end',
+          icon: 'info',
+          title: `الأوردر #${alreadyDeferred.orderNumber || alreadyDeferred.order_number || code} موجود بالفعل في النزول`,
+          showConfirmButton: false,
+          timer: 1800
+        });
+      } else {
+        Swal.fire({
+          toast: true,
+          position: 'top-end',
+          icon: 'warning',
+          title: `لم يتم العثور على الأوردر (${code}) في عهدة المندوب الحالية`,
+          showConfirmButton: false,
+          timer: 2200
+        });
+      }
+      setDeferredBarcodeInput('');
+      setTimeout(() => deferredBarcodeRef.current?.focus(), 50);
+      return;
+    }
+
+    try {
+      setDeferredScanBusy(true);
+      const oid = Number(getRealOrderId(foundActive));
+      const targetJournalId = openDailyInfo?.id ? Number(openDailyInfo.id) : undefined;
+      await fetch(`${API_BASE_PATH}/api.php?module=sales&action=updateJournalOrderStatus`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ rep_id: Number(selectedRepId), order_ids: [oid], status: 'deferred', journal_id: targetJournalId })
+      });
+      await loadRepData(selectedRepId);
+      setDeferredBarcodeInput('');
+      Swal.fire({
+        toast: true,
+        position: 'top-end',
+        icon: 'success',
+        title: `تم تحويل الأوردر #${foundActive.orderNumber || foundActive.order_number || oid} إلى النزول`,
+        showConfirmButton: false,
+        timer: 1500
+      });
+    } catch (e) {
+      console.error(e);
+      Swal.fire('خطأ', 'فشل تحويل الأوردر إلى النزول.', 'error');
+    } finally {
+      setDeferredScanBusy(false);
+      setTimeout(() => deferredBarcodeRef.current?.focus(), 50);
     }
   };
 
@@ -2493,7 +2564,7 @@ const SalesDailyClose: React.FC = () => {
             {/* Deferred Orders */}
             <div className="border border-slate-200 dark:border-slate-700 rounded-2xl p-3 flex flex-col max-h-[600px]">
               <div className="flex flex-col gap-2 mb-3">
-                <div className="flex items-center justify-between">
+                <div className="flex items-center justify-between flex-wrap gap-2">
                   <div className="flex items-center gap-2">
                     <div className="text-sm font-bold text-slate-800 dark:text-slate-200">النزول (في عهدة المندوب) ({deferredOrders.length})</div>
                     {deferredOrders.length > 0 && (
@@ -2508,6 +2579,34 @@ const SalesDailyClose: React.FC = () => {
                     <button onClick={() => setDeferredOrdersViewMode('list')} className={`p-1 rounded-md ${deferredOrdersViewMode === 'list' ? 'bg-white dark:bg-slate-700 text-indigo-600' : 'text-slate-500'}`}><List size={14} /></button>
                     <button onClick={() => setDeferredOrdersViewMode('card')} className={`p-1 rounded-md ${deferredOrdersViewMode === 'card' ? 'bg-white dark:bg-slate-700 text-indigo-600' : 'text-slate-500'}`}><LayoutGrid size={14} /></button>
                   </div>
+                </div>
+                <div className="flex items-center gap-1.5">
+                  <div className="relative flex-1">
+                    <Search size={14} className="absolute right-2.5 top-1/2 -translate-y-1/2 text-amber-500 pointer-events-none" />
+                    <input
+                      ref={deferredBarcodeRef}
+                      type="text"
+                      value={deferredBarcodeInput}
+                      onChange={e => setDeferredBarcodeInput(e.target.value)}
+                      onKeyDown={e => {
+                        if (e.key === 'Enter') {
+                          e.preventDefault();
+                          handleDeferredBarcodeScan();
+                        }
+                      }}
+                      disabled={deferredScanBusy || loading}
+                      placeholder="امسح أو اكتب باركود / رقم الأوردر للنزول..."
+                      className="w-full pr-8 pl-2.5 py-1.5 rounded-xl border border-amber-200 dark:border-amber-800/60 bg-amber-50/50 dark:bg-slate-800 text-xs font-bold text-slate-800 dark:text-slate-100 placeholder-slate-400 focus:outline-none focus:ring-2 focus:ring-amber-400"
+                    />
+                  </div>
+                  <button
+                    type="button"
+                    onClick={handleDeferredBarcodeScan}
+                    disabled={deferredScanBusy || loading || !deferredBarcodeInput.trim()}
+                    className="px-3 py-1.5 rounded-xl bg-amber-500 hover:bg-amber-600 disabled:opacity-50 text-white text-xs font-bold transition-colors shrink-0 flex items-center gap-1"
+                  >
+                    {deferredScanBusy ? <Loader2 size={13} className="animate-spin" /> : 'نزول'}
+                  </button>
                 </div>
               </div>
               <div className={`overflow-y-auto flex-1 custom-scrollbar pr-1 ${deferredOrdersViewMode === 'list' ? 'divide-y divide-slate-100 dark:divide-slate-800' : 'space-y-2'}`}>
