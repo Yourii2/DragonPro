@@ -3188,16 +3188,26 @@ const OrdersModule: React.FC<OrdersModuleProps> = ({ initialView }) => {
               )}
             </>
           )}
-          {/* Mobile Floating Print Bar */}
+          {/* Floating Print Bar (Desktop & Mobile) */}
           {selectedOrders.length > 0 && (
-            <div className="md:hidden fixed bottom-4 inset-x-4 z-40 bg-white/95 dark:bg-slate-900/95 backdrop-blur-md border border-blue-200 dark:border-blue-800 shadow-2xl rounded-2xl p-3 flex items-center justify-between gap-2">
-              <button
-                type="button"
-                onClick={() => setSelectedOrders([])}
-                className="px-3 py-2.5 rounded-xl bg-slate-100 dark:bg-slate-800 text-slate-600 dark:text-slate-300 text-xs font-bold shrink-0"
-              >
-                إلغاء ({selectedOrders.length})
-              </button>
+            <div className="fixed bottom-5 inset-x-4 md:inset-x-auto md:left-1/2 md:-translate-x-1/2 md:min-w-[440px] z-50 bg-white/95 dark:bg-slate-900/95 backdrop-blur-md border border-blue-200 dark:border-blue-800 shadow-2xl rounded-2xl p-3 flex items-center justify-between gap-2.5">
+              <div className="flex items-center gap-2 shrink-0">
+                <button
+                  type="button"
+                  onClick={toggleSelectAll}
+                  className="px-3 py-2.5 rounded-xl bg-slate-100 dark:bg-slate-800 hover:bg-slate-200 dark:hover:bg-slate-700 text-slate-700 dark:text-slate-200 text-xs font-bold transition-colors flex items-center gap-1.5"
+                >
+                  {selectedOrders.length === filteredOrders.length && filteredOrders.length > 0 ? <CheckSquare size={14} className="text-blue-600" /> : <Square size={14} />}
+                  {selectedOrders.length === filteredOrders.length ? 'إلغاء الكل' : 'تحديد الكل'}
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setSelectedOrders([])}
+                  className="px-3 py-2.5 rounded-xl bg-rose-50 dark:bg-rose-900/30 hover:bg-rose-100 dark:hover:bg-rose-900/50 text-rose-600 dark:text-rose-400 text-xs font-bold transition-colors"
+                >
+                  إلغاء ({selectedOrders.length})
+                </button>
+              </div>
               <button
                 type="button"
                 onClick={() => {
@@ -3208,10 +3218,10 @@ const OrdersModule: React.FC<OrdersModuleProps> = ({ initialView }) => {
                   }
                   handlePrint(targetOrders);
                 }}
-                className="flex-1 flex items-center justify-center gap-2 bg-blue-600 hover:bg-blue-700 text-white px-4 py-2.5 rounded-xl text-xs font-bold shadow-lg shadow-blue-200 dark:shadow-none transition-all"
+                className="flex-1 flex items-center justify-center gap-2 bg-blue-600 hover:bg-blue-700 text-white px-5 py-2.5 rounded-xl text-xs font-bold shadow-lg shadow-blue-200 dark:shadow-none transition-all cursor-pointer"
               >
                 <Printer size={16} />
-                طباعة المحدد ({selectedOrders.length})
+                طباعة الأوردرات المحددة ({selectedOrders.length})
               </button>
             </div>
           )}
