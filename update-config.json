@@ -2,9 +2,9 @@
   "github": {
     "owner": "Yourii2",
     "repo": "DragonPro",
-    "version": "2.1.14",
-    "buildDate": "2026-12-09",
-    "assetName": "DragonPro_v2.1.14.zip"
+    "version": "2.1.15",
+    "buildDate": "2026-12-18",
+    "assetName": "DragonPro_v2.1.15.zip"
   },
   "preserve": [
     "config.php",
