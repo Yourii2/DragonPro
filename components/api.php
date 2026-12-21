@@ -1227,6 +1227,20 @@ if (!function_exists('ensure_attendance_tables')) {
                     UNIQUE(holiday_date)
                 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci");
             }
+            if (!table_exists($pdo, 'attendance_leaves')) {
+                execute_query($pdo, "CREATE TABLE IF NOT EXISTS attendance_leaves (
+                    id INT AUTO_INCREMENT PRIMARY KEY,
+                    employee_id INT NOT NULL,
+                    leave_type ENUM('annual','sick','casual','permission') DEFAULT 'annual',
+                    leave_date DATE NOT NULL,
+                    permission_minutes INT DEFAULT 0,
+                    is_paid TINYINT(1) DEFAULT 1,
+                    notes TEXT NULL,
+                    created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+                    INDEX(employee_id),
+                    INDEX(leave_date)
+                ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci");
+            }
             if (!table_exists($pdo, 'attendance_logs')) {
                 execute_query($pdo, "CREATE TABLE IF NOT EXISTS attendance_logs (
                     id INT AUTO_INCREMENT PRIMARY KEY,
@@ -1524,35 +1538,69 @@ if (!function_exists('hik_push_user')) {
      * @return array ['success'=>bool, 'message'=>string]
      */
     function hik_push_user(array $device, string $employeeNo, string $name, ?string $validFrom = null, ?string $validTo = null): array {
-        try {
-            $safeName = hik_safe_name($name, 32);
-            $userInfo = [
-                'employeeNo'  => trim((string)$employeeNo),
-                'name'        => $safeName,
-                'userType'    => 'normal',
-                'localUIRight'=> false,
-                'numOfCard'   => 0,
-            ];
-            if ($validFrom && $validTo) {
-                $userInfo['Valid'] = [
-                    'enable'    => true,
-                    'beginTime' => $validFrom,
-                    'endTime'   => $validTo,
-                    'timeType'  => 'local',
-                ];
-            }
-            $body = ['UserInfo' => [$userInfo]];
-            $j    = hik_isapi_request($device, '/ISAPI/AccessControl/UserInfo/SetUp?format=json', 'POST', $body, 15);
-
-            // Check for error in response
-            if (!empty($j['statusCode']) && $j['statusCode'] !== 1 && $j['statusCode'] !== 0) {
-                $msg = $j['subStatusCode'] ?? $j['statusString'] ?? 'فشل رفع المستخدم إلى الجهاز.';
-                return ['success' => false, 'message' => $msg];
-            }
-            return ['success' => true, 'message' => "تم رفع الموظف #$employeeNo إلى الجهاز."];
-        } catch (Exception $e) {
-            return ['success' => false, 'message' => $e->getMessage()];
+        $empNo = trim((string)$employeeNo);
+        if ($empNo === '') {
+            return ['success' => false, 'message' => 'رقم المستخدم على الجهاز مطلوب.'];
         }
+        $safeName = hik_safe_name($name, 32);
+        if ($safeName === '') $safeName = 'User ' . $empNo;
+
+        $vBegin = $validFrom ?: '2020-01-01T00:00:00';
+        $vEnd   = $validTo   ?: '2037-12-31T23:59:59';
+
+        $userInfoFull = [
+            'employeeNo'   => $empNo,
+            'name'         => $safeName,
+            'userType'     => 'normal',
+            'localUIRight' => false,
+            'doorRight'    => '1',
+            'RightPlan'    => [['doorNo' => 1, 'planTemplateNo' => '1']],
+            'Valid'        => [
+                'enable'    => true,
+                'beginTime' => $vBegin,
+                'endTime'   => $vEnd,
+                'timeType'  => 'local',
+            ],
+        ];
+        $userInfoMinimal = [
+            'employeeNo' => $empNo,
+            'name'       => $safeName,
+            'userType'   => 'normal',
+            'Valid'      => [
+                'enable'    => true,
+                'beginTime' => $vBegin,
+                'endTime'   => $vEnd,
+                'timeType'  => 'local',
+            ],
+        ];
+
+        // Try Hikvision ISAPI endpoints in order of compatibility:
+        // 1) PUT /SetUp with single UserInfo object (DS-K1A8503MF / DS-K1T standard)
+        // 2) PUT /SetUp minimal object
+        // 3) PUT /Modify (for existing users on older firmware)
+        // 4) POST /Record (for new users on older firmware)
+        $attempts = [
+            ['/ISAPI/AccessControl/UserInfo/SetUp?format=json',  'PUT',  ['UserInfo' => $userInfoFull]],
+            ['/ISAPI/AccessControl/UserInfo/SetUp?format=json',  'PUT',  ['UserInfo' => $userInfoMinimal]],
+            ['/ISAPI/AccessControl/UserInfo/Modify?format=json', 'PUT',  ['UserInfo' => $userInfoMinimal]],
+            ['/ISAPI/AccessControl/UserInfo/Record?format=json', 'POST', ['UserInfo' => $userInfoFull]],
+            ['/ISAPI/AccessControl/UserInfo/Record?format=json', 'POST', ['UserInfo' => $userInfoMinimal]],
+        ];
+
+        $lastErr = 'فشل رفع المستخدم إلى الجهاز.';
+        foreach ($attempts as [$ep, $method, $body]) {
+            try {
+                $j = hik_isapi_request($device, $ep, $method, $body, 15);
+                $sc = isset($j['statusCode']) ? intval($j['statusCode']) : 1;
+                if ($sc === 1 || $sc === 0) {
+                    return ['success' => true, 'message' => "تم رفع الموظف #$empNo إلى الجهاز."];
+                }
+                $lastErr = $j['subStatusCode'] ?? $j['statusString'] ?? $lastErr;
+            } catch (Exception $e) {
+                $lastErr = $e->getMessage();
+            }
+        }
+        return ['success' => false, 'message' => $lastErr];
     }
 }
 
@@ -1572,6 +1620,53 @@ if (!function_exists('hik_delete_device_user')) {
         } catch (Exception $e) {
             return ['success' => false, 'message' => $e->getMessage()];
         }
+    }
+}
+
+if (!function_exists('hik_sync_device_time')) {
+    function hik_sync_device_time(array $device): array {
+        $ip   = trim((string)($device['ip'] ?? ''));
+        $port = intval($device['port'] ?? 80);
+        $proto= trim((string)($device['protocol'] ?? 'http'));
+        $user = (string)($device['username'] ?? 'admin');
+        $pass = (string)($device['password'] ?? '');
+        if ($ip === '') return ['success' => false, 'message' => 'IP غير محدد للجهاز.'];
+
+        $localTime = date('Y-m-d\TH:i:sP'); // e.g. 2026-12-22T01:45:00+02:00
+        $tzOffsetHours = intval(round(date('Z') / 3600));
+        // Hikvision POSIX TZ sign is inverted: +02:00 => CST-2:00:00
+        $hikTz = 'CST' . ($tzOffsetHours >= 0 ? ('-' . $tzOffsetHours) : ('+' . abs($tzOffsetHours))) . ':00:00';
+
+        $xmlBody = '<?xml version="1.0" encoding="UTF-8"?>'
+            . '<Time version="2.0" xmlns="http://www.isapi.org/ver20/XMLSchema">'
+            . '<timeMode>manual</timeMode>'
+            . '<localTime>' . $localTime . '</localTime>'
+            . '<timeZone>' . $hikTz . '</timeZone>'
+            . '</Time>';
+
+        $url = $proto . '://' . $ip . ':' . $port . '/ISAPI/System/time';
+        $ch = curl_init($url);
+        curl_setopt_array($ch, [
+            CURLOPT_RETURNTRANSFER => true,
+            CURLOPT_TIMEOUT        => 12,
+            CURLOPT_CONNECTTIMEOUT => 6,
+            CURLOPT_HTTPAUTH       => CURLAUTH_DIGEST | CURLAUTH_BASIC,
+            CURLOPT_USERPWD        => "$user:$pass",
+            CURLOPT_SSL_VERIFYPEER => false,
+            CURLOPT_SSL_VERIFYHOST => false,
+            CURLOPT_CUSTOMREQUEST  => 'PUT',
+            CURLOPT_HTTPHEADER     => ['Content-Type: application/xml; charset=utf-8'],
+            CURLOPT_POSTFIELDS     => $xmlBody,
+        ]);
+        $resp = curl_exec($ch);
+        $err  = curl_error($ch);
+        $code = curl_getinfo($ch, CURLINFO_HTTP_CODE);
+        curl_close($ch);
+
+        if ($resp === false || $err) return ['success' => false, 'message' => 'خطأ اتصال: ' . $err];
+        if ($code === 401) return ['success' => false, 'message' => 'اسم المستخدم أو كلمة المرور غير صحيحة (HTTP 401).'];
+        if ($code >= 400) return ['success' => false, 'message' => 'رفض الجهاز تحديث الوقت (HTTP ' . $code . '): ' . substr((string)$resp, 0, 200)];
+        return ['success' => true, 'message' => "تمت مزامنة وقت وتوقيت الجهاز بنجاح إلى: $localTime"];
     }
 }
 
@@ -1620,7 +1715,7 @@ if (!function_exists('hik_push_shift')) {
             }
             return ['success' => true, 'message' => "تم رفع الوردية '$name' إلى الجهاز."];
         } catch (Exception $e) {
-            return ['success' => false, 'message' => $e->getMessage()];
+            return ['success' => false, 'message' => 'هذا الموديل من الجهاز لا يدعم حفظ الورديات داخلياً (لا مشكلة — نظام DragonPro يحسب الورديات والتأخير والرواتب تلقائياً من السيرفر). التفاصيل: ' . $e->getMessage()];
         }
     }
 }
@@ -1805,24 +1900,26 @@ if (!function_exists('attendance_driver_pull_logs')) {
                         $ct = $row['time'] ?? $row['checkTime'] ?? $row['eventTime'] ?? null;
                         if (!$du || !$ct) continue;
 
-                        $timeClean = str_replace('T', ' ', substr(trim((string)$ct), 0, 19));
-
-                        // Parse direction
-                        $dir = 'unknown';
-                        $attStatus = strtolower((string)($row['attendanceStatus'] ?? ''));
-                        if (in_array($attStatus, ['checkin', 'in', '1'])) {
-                            $dir = 'in';
-                        } elseif (in_array($attStatus, ['checkout', 'out', '2'])) {
-                            $dir = 'out';
-                        } else {
-                            $readerNo = intval($row['cardReaderNo'] ?? 1);
-                            if ($readerNo === 1) $dir = 'in';
-                            elseif ($readerNo === 2) $dir = 'out';
+                        $ctStr = trim((string)$ct);
+                        $rawTimeClean = str_replace('T', ' ', substr($ctStr, 0, 19));
+                        $timeClean = $rawTimeClean;
+                        if (preg_match('/([+-]\d{2}:\d{2}|Z)$/i', $ctStr)) {
+                            try {
+                                $dtObj = new DateTime($ctStr);
+                                $dtObj->setTimezone(new DateTimeZone(date_default_timezone_get()));
+                                $timeClean = $dtObj->format('Y-m-d H:i:s');
+                            } catch (Exception $eDt) {
+                                $timeClean = $rawTimeClean;
+                            }
                         }
+
+                        // Direction will be finalized per-day (first punch = in, second+ punch = out)
+                        $dir = 'in';
 
                         $logs[] = [
                             'device_user_id' => (string)$du,
                             'check_time' => $timeClean,
+                            'raw_check_time' => $rawTimeClean,
                             'direction' => $dir,
                             'raw_payload' => $row
                         ];
@@ -1873,19 +1970,33 @@ if (!function_exists('attendance_pull_and_store')) {
         $insert = $pdo->prepare("INSERT INTO attendance_logs (employee_id, device_id, device_user_id, check_time, direction, source, raw_payload) VALUES (?, ?, ?, ?, ?, ?, ?)");
         $mapEmp = $pdo->prepare("SELECT employee_id FROM attendance_device_users WHERE device_id = ? AND device_user_id = ? LIMIT 1");
         $checkDup = $pdo->prepare("SELECT id FROM attendance_logs WHERE device_id = ? AND device_user_id = ? AND check_time = ? LIMIT 1");
+        $fixTzRow = $pdo->prepare("UPDATE attendance_logs SET check_time = ? WHERE id = ?");
 
         $inserted = 0;
+        $updatedTz = 0;
         $mappedEmployees = 0;
         foreach ($items as $it) {
             if (!is_array($it)) continue;
             $device_user_id = trim((string)($it['device_user_id'] ?? ''));
             $check_time = trim((string)($it['check_time'] ?? ''));
+            $raw_check_time = trim((string)($it['raw_check_time'] ?? ''));
             if ($device_user_id === '' || $check_time === '') continue;
 
             // Prevent duplicate records on repeated pulls
             $checkDup->execute([$device_id, $device_user_id, $check_time]);
             if ($checkDup->fetchColumn()) {
                 continue;
+            }
+
+            // If a legacy row exists with the unconverted timezone string, update its check_time in-place
+            if ($raw_check_time !== '' && $raw_check_time !== $check_time) {
+                $checkDup->execute([$device_id, $device_user_id, $raw_check_time]);
+                $legacyId = $checkDup->fetchColumn();
+                if ($legacyId) {
+                    $fixTzRow->execute([$check_time, $legacyId]);
+                    $updatedTz++;
+                    continue;
+                }
             }
 
             $employee_id = null;
@@ -1904,16 +2015,38 @@ if (!function_exists('attendance_pull_and_store')) {
                 $device_id,
                 $device_user_id,
                 $check_time,
-                $it['direction'] ?? 'unknown',
+                $it['direction'] ?? 'in',
                 'pull',
                 $raw
             ]);
             $inserted++;
         }
 
+        // Normalize directions per (device_user_id, date): first punch = 'in', subsequent punches (>2 min) = 'out'
+        try {
+            $normStart = date('Y-m-d 00:00:00', strtotime($start_date . ' -1 day'));
+            $normEnd   = date('Y-m-d 23:59:59', strtotime($end_date . ' +1 day'));
+            $normStmt  = execute_query($pdo, "SELECT id, device_user_id, check_time, direction FROM attendance_logs WHERE device_id = ? AND check_time BETWEEN ? AND ? ORDER BY device_user_id ASC, check_time ASC, id ASC", [$device_id, $normStart, $normEnd]);
+            $updDir    = $pdo->prepare("UPDATE attendance_logs SET direction = ? WHERE id = ?");
+            $firstByUserDay = [];
+            foreach ($normStmt->fetchAll(PDO::FETCH_ASSOC) as $nr) {
+                $uKey = $nr['device_user_id'] . '|' . substr((string)$nr['check_time'], 0, 10);
+                $ts = strtotime($nr['check_time']);
+                if (!isset($firstByUserDay[$uKey])) {
+                    $firstByUserDay[$uKey] = $ts;
+                    $desired = 'in';
+                } else {
+                    $desired = (($ts - $firstByUserDay[$uKey]) > 120) ? 'out' : 'in';
+                }
+                if (($nr['direction'] ?? '') !== $desired) {
+                    $updDir->execute([$desired, $nr['id']]);
+                }
+            }
+        } catch (Exception $eNorm) {}
+
         execute_query($pdo, "UPDATE attendance_devices SET last_sync_at = NOW() WHERE id = ?", [$device_id]);
 
-        if ($inserted > 0 && function_exists('attendance_generate_summary_range')) {
+        if (($inserted > 0 || $updatedTz > 0) && function_exists('attendance_generate_summary_range')) {
             try {
                 attendance_generate_summary_range($pdo, $start_date, $end_date);
             } catch (Exception $eSum) {
@@ -1922,6 +2055,9 @@ if (!function_exists('attendance_pull_and_store')) {
         }
 
         $msg = "تم سحب $inserted حركة جديدة بنجاح.";
+        if ($updatedTz > 0) {
+            $msg .= " (تم تصحيح توقيت $updatedTz حركة سابقة لتوقيت الجهاز المحلي).";
+        }
         if ($mappedEmployees > 0) {
             $msg .= " (تم ربط $mappedEmployees حركة بموظفين).";
         }
@@ -3564,6 +3700,61 @@ function refresh_rep_daily_journal_status_counts($pdo, $journalId) {
     );
 }
 
+function attendance_calc_shift_financials(float $baseSalary, ?array $shift, int $lateDays, int $lateMinutes, int $earlyMinutes, int $absentDays, int $overtimeMinutes): array {
+    $dailyWage = $baseSalary > 0 ? ($baseSalary / 30.0) : 0.0;
+    $shiftHours = 8.0;
+    if ($shift && !empty($shift['start_time']) && !empty($shift['end_time'])) {
+        $st = strtotime('2000-01-01 ' . $shift['start_time']);
+        $et = strtotime('2000-01-01 ' . $shift['end_time']);
+        if ($st !== false && $et !== false) {
+            if ($et <= $st) $et += 86400;
+            $rawH = (($et - $st) / 3600.0) - (floatval($shift['break_minutes'] ?? 0) / 60.0);
+            if ($rawH >= 1.0) $shiftHours = $rawH;
+        }
+    }
+    $hourlyWage = $shiftHours > 0 ? ($dailyWage / $shiftHours) : 0.0;
+
+    $lateType = strtolower(trim((string)($shift['late_penalty_type'] ?? 'day')));
+    if ($lateType !== 'hour') $lateType = 'day';
+
+    $lateRate    = floatval($shift['late_penalty_per_minute'] ?? 0);
+    $earlyRate   = floatval($shift['early_leave_penalty_per_minute'] ?? 0);
+    $absenceRate = floatval($shift['absence_penalty_per_day'] ?? 0);
+    $otRate      = floatval($shift['overtime_rate_per_hour'] ?? 0);
+
+    if ($lateType === 'day') {
+        // خصم التأخير باليوم: مثلاً 0.5 = نص يوم عن كل يوم تأخير
+        $latePenalty = $lateDays * $lateRate * $dailyWage;
+    } else {
+        // خصم التأخير بالساعة: الساعة بكام ساعة من أجر الساعة
+        $latePenalty = ($lateMinutes / 60.0) * $lateRate * $hourlyWage;
+    }
+
+    // خصم الخروج المبكر: الساعة بكام ساعة من أجر الساعة
+    $earlyPenalty = ($earlyMinutes / 60.0) * $earlyRate * $hourlyWage;
+
+    // خصم الغياب: اليوم بكام يوم من أجر اليوم
+    $absencePenalty = $absentDays * $absenceRate * $dailyWage;
+
+    // الإضافي: الساعة بكام ساعة من أجر الساعة
+    $overtimeBonus = ($overtimeMinutes / 60.0) * $otRate * $hourlyWage;
+
+    return [
+        'daily_wage'      => round($dailyWage, 2),
+        'hourly_wage'     => round($hourlyWage, 2),
+        'shift_hours'     => round($shiftHours, 2),
+        'late_type'       => $lateType,
+        'late_rate'       => $lateRate,
+        'early_rate'      => $earlyRate,
+        'absence_rate'    => $absenceRate,
+        'overtime_rate'   => $otRate,
+        'late_penalty'    => round($latePenalty, 2),
+        'early_penalty'   => round($earlyPenalty, 2),
+        'absence_penalty' => round($absencePenalty, 2),
+        'overtime_bonus'  => round($overtimeBonus, 2),
+    ];
+}
+
 function attendance_get_shift($pdo, $employee_id, $work_date) {
     $dow = intval(date('w', strtotime($work_date)));
     $stmt = execute_query(
@@ -3612,18 +3803,12 @@ function attendance_is_weekly_off($shift, $work_date) {
 }
 
 function attendance_compute_shift_metrics($firstIn, $lastOut, DateTime $startDateTime, DateTime $endDateTime, array $shift) {
-    // Handle single-punch days so one punch is not counted as both check-in and check-out
+    // First punch of the day is always check-in (حضور); second/last punch (>2 min later) is check-out (انصراف)
     if ($firstIn && $lastOut) {
         $inTs = strtotime($firstIn);
         $outTs = strtotime($lastOut);
-        if (abs($outTs - $inTs) <= 60) {
-            $distStart = abs($inTs - $startDateTime->getTimestamp());
-            $distEnd = abs($inTs - $endDateTime->getTimestamp());
-            if ($distStart <= $distEnd) {
-                $lastOut = null;
-            } else {
-                $firstIn = null;
-            }
+        if (abs($outTs - $inTs) <= 120) {
+            $lastOut = null;
         }
     }
 
@@ -3726,6 +3911,21 @@ function attendance_generate_summary_range($pdo, $start, $end) {
 
     $upsert = $pdo->prepare("INSERT INTO attendance_daily_summary (employee_id, shift_id, work_date, first_in, last_out, late_minutes, early_leave_minutes, overtime_minutes, is_absent, status, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NOW()) ON DUPLICATE KEY UPDATE shift_id = VALUES(shift_id), first_in = VALUES(first_in), last_out = VALUES(last_out), late_minutes = VALUES(late_minutes), early_leave_minutes = VALUES(early_leave_minutes), overtime_minutes = VALUES(overtime_minutes), is_absent = VALUES(is_absent), status = VALUES(status), updated_at = NOW()");
 
+    // Preload approved leaves & permissions for the date range
+    $leavesMap = [];
+    if (table_exists($pdo, 'attendance_leaves')) {
+        try {
+            $lvStmt = execute_query(
+                $pdo,
+                "SELECT employee_id, leave_date, leave_type, permission_minutes, is_paid FROM attendance_leaves WHERE leave_date BETWEEN ? AND ?",
+                [$startDt->format('Y-m-d'), $endDt->format('Y-m-d')]
+            );
+            foreach ($lvStmt->fetchAll(PDO::FETCH_ASSOC) as $lv) {
+                $leavesMap[intval($lv['employee_id']) . '|' . $lv['leave_date']] = $lv;
+            }
+        } catch (Exception $eLv) {}
+    }
+
     foreach ($employees as $emp) {
         $hireDateStr = !empty($emp['hire_date']) ? substr((string)$emp['hire_date'], 0, 10) : null;
         $cursor = clone $startDt;
@@ -3746,7 +3946,30 @@ function attendance_generate_summary_range($pdo, $start, $end) {
                 $cursor->modify('+1 day');
                 continue;
             }
+
+            $leaveRec = $leavesMap[intval($emp['id']) . '|' . $work_date] ?? null;
+            if ($leaveRec && $leaveRec['leave_type'] !== 'permission' && intval($leaveRec['is_paid'] ?? 1) === 1) {
+                $upsert->execute([$emp['id'], $shift['id'], $work_date, null, null, 0, 0, 0, 0, 'leave']);
+                $cursor->modify('+1 day');
+                continue;
+            }
+
             $summary = attendance_calculate_summary($pdo, $emp['id'], $work_date, $shift);
+            if ($leaveRec && $leaveRec['leave_type'] === 'permission' && intval($leaveRec['permission_minutes'] ?? 0) > 0) {
+                $permRem = intval($leaveRec['permission_minutes']);
+                if ($summary['late_minutes'] > 0) {
+                    $ded = min($summary['late_minutes'], $permRem);
+                    $summary['late_minutes'] -= $ded;
+                    $permRem -= $ded;
+                }
+                if ($permRem > 0 && $summary['early_leave_minutes'] > 0) {
+                    $ded = min($summary['early_leave_minutes'], $permRem);
+                    $summary['early_leave_minutes'] -= $ded;
+                }
+                if ($summary['status'] === 'late' && $summary['late_minutes'] === 0) {
+                    $summary['status'] = 'present';
+                }
+            }
             if (attendance_is_weekly_off($shift, $work_date) && intval($summary['is_absent'] ?? 0) === 1) {
                 $summary['is_absent'] = 0;
                 $summary['status'] = 'holiday';
@@ -9214,6 +9437,16 @@ switch ($module) {
             echo json_encode(array_merge(['success'=>$result['success']], $result));
             break;
         }
+        if ($action === 'syncTime') {
+            check_permission_or_die($pdo, 'employees', 'edit');
+            $device_id = intval($input['device_id'] ?? ($_GET['device_id'] ?? 0));
+            if (!$device_id) { echo json_encode(['success'=>false,'message'=>'device_id required']); break; }
+            $device = execute_query($pdo, "SELECT * FROM attendance_devices WHERE id=? LIMIT 1", [$device_id])->fetch(PDO::FETCH_ASSOC);
+            if (!$device) { echo json_encode(['success'=>false,'message'=>'Device not found']); break; }
+            $result = hik_sync_device_time($device);
+            echo json_encode($result, JSON_UNESCAPED_UNICODE);
+            break;
+        }
         if ($action === 'pullDeviceUsers') {
             check_permission_or_die($pdo, 'employees', 'view');
             $device_id = intval($input['device_id'] ?? ($_GET['device_id'] ?? 0));
@@ -9337,11 +9570,25 @@ switch ($module) {
                 echo json_encode(['success' => false, 'message' => 'employee_id, device_id and device_user_id are required.']);
                 break;
             }
-            execute_query($pdo, "DELETE FROM attendance_device_users WHERE employee_id = ?", [$employee_id]);
+            // Clear any previous mapping for this employee OR for this (device_id, device_user_id)
+            execute_query($pdo, "DELETE FROM attendance_device_users WHERE employee_id = ? OR (device_id = ? AND device_user_id = ?)", [$employee_id, $device_id, $device_user_id]);
             execute_query($pdo, "INSERT INTO attendance_device_users (device_id, employee_id, device_user_id) VALUES (?, ?, ?)", [$device_id, $employee_id, $device_user_id]);
-            // Backfill any existing unmapped logs for this device user
-            execute_query($pdo, "UPDATE attendance_logs SET employee_id = ? WHERE device_id = ? AND device_user_id = ? AND employee_id IS NULL", [$employee_id, $device_id, $device_user_id]);
+            // Update logs for this device user to point to the newly mapped employee
+            execute_query($pdo, "UPDATE attendance_logs SET employee_id = ? WHERE device_id = ? AND device_user_id = ?", [$employee_id, $device_id, $device_user_id]);
             echo json_encode(['success' => true]);
+            break;
+        }
+        if ($action === 'unsetForDeviceUser') {
+            $device_id = intval($input['device_id'] ?? 0);
+            $device_user_id = trim((string)($input['device_user_id'] ?? ''));
+            if (!$device_id || $device_user_id === '') {
+                http_response_code(400);
+                echo json_encode(['success' => false, 'message' => 'device_id and device_user_id are required.']);
+                break;
+            }
+            execute_query($pdo, "DELETE FROM attendance_device_users WHERE device_id = ? AND device_user_id = ?", [$device_id, $device_user_id]);
+            execute_query($pdo, "UPDATE attendance_logs SET employee_id = NULL WHERE device_id = ? AND device_user_id = ?", [$device_id, $device_user_id]);
+            echo json_encode(['success' => true, 'message' => 'تم إلغاء ربط الموظف بنجاح.']);
             break;
         }
         handle_crud($pdo, 'attendance_device_users', $input, ['device_id', 'employee_id', 'device_user_id']);
@@ -9388,9 +9635,19 @@ switch ($module) {
             }
             $hasWeekly = column_exists($pdo, 'attendance_shifts', 'weekly_off_days');
         }
+        $hasLateType = column_exists($pdo, 'attendance_shifts', 'late_penalty_type');
+        if (!$hasLateType) {
+            try {
+                execute_query($pdo, "ALTER TABLE attendance_shifts ADD COLUMN late_penalty_type VARCHAR(16) DEFAULT 'day'");
+            } catch (Exception $e) {}
+            $hasLateType = column_exists($pdo, 'attendance_shifts', 'late_penalty_type');
+        }
         $fields = ['name', 'start_time', 'end_time', 'break_minutes', 'grace_in_minutes', 'grace_out_minutes', 'late_penalty_per_minute', 'early_leave_penalty_per_minute', 'absence_penalty_per_day', 'overtime_rate_per_hour', 'is_night_shift'];
         if ($hasWeekly) {
             $fields[] = 'weekly_off_days';
+        }
+        if ($hasLateType) {
+            $fields[] = 'late_penalty_type';
         }
         handle_crud($pdo, 'attendance_shifts', $input, $fields);
         break;
@@ -9413,6 +9670,21 @@ switch ($module) {
             check_permission_or_die($pdo, 'employees', $perm_code);
         }
         handle_crud($pdo, 'attendance_holidays', $input, ['name', 'holiday_date', 'is_paid']);
+        break;
+    case 'attendance_leaves':
+        ensure_hrm_tables($pdo);
+        ensure_attendance_tables($pdo);
+        $action = $_GET['action'] ?? 'getAll';
+        $perm_code = map_action_to_perm($action);
+        if ($perm_code) {
+            check_permission_or_die($pdo, 'employees', $perm_code);
+        }
+        if ($action === 'getAll') {
+            $rows = execute_query($pdo, "SELECT l.*, e.name AS employee_name FROM attendance_leaves l LEFT JOIN employees e ON e.id = l.employee_id ORDER BY l.leave_date DESC, l.id DESC")->fetchAll(PDO::FETCH_ASSOC);
+            echo json_encode(['success' => true, 'data' => $rows], JSON_UNESCAPED_UNICODE);
+            break;
+        }
+        handle_crud($pdo, 'attendance_leaves', $input, ['employee_id', 'leave_type', 'leave_date', 'permission_minutes', 'is_paid', 'notes']);
         break;
     case 'attendance_logs':
         ensure_hrm_tables($pdo);
@@ -9469,8 +9741,21 @@ switch ($module) {
                 echo json_encode(['success' => false, 'message' => 'start_date and end_date required.']);
                 break;
             }
-            $stmt = execute_query($pdo, "SELECT * FROM attendance_logs WHERE check_time BETWEEN ? AND ? ORDER BY check_time ASC", [$start . ' 00:00:00', $end . ' 23:59:59']);
-            echo json_encode(['success' => true, 'data' => $stmt->fetchAll(PDO::FETCH_ASSOC)]);
+            $stmt = execute_query($pdo, "SELECT * FROM attendance_logs WHERE check_time BETWEEN ? AND ? ORDER BY check_time ASC, id ASC", [$start . ' 00:00:00', $end . ' 23:59:59']);
+            $logRows = $stmt->fetchAll(PDO::FETCH_ASSOC);
+            $firstPunchByUserDay = [];
+            foreach ($logRows as &$lr) {
+                $uKey = ($lr['employee_id'] ?: ('u_' . $lr['device_user_id'])) . '|' . substr((string)$lr['check_time'], 0, 10);
+                $ts = strtotime((string)$lr['check_time']);
+                if (!isset($firstPunchByUserDay[$uKey])) {
+                    $firstPunchByUserDay[$uKey] = $ts;
+                    $lr['direction'] = 'in';
+                } else {
+                    $lr['direction'] = (($ts - $firstPunchByUserDay[$uKey]) > 120) ? 'out' : 'in';
+                }
+            }
+            unset($lr);
+            echo json_encode(['success' => true, 'data' => $logRows]);
             break;
         }
         handle_crud($pdo, 'attendance_logs', $input, ['employee_id', 'device_id', 'device_user_id', 'check_time', 'direction', 'source', 'raw_payload']);
@@ -9569,12 +9854,20 @@ switch ($module) {
             $txMap = [];
             $shiftNamesMap = [];
 
+            if (!column_exists($pdo, 'attendance_shifts', 'late_penalty_type')) {
+                try { execute_query($pdo, "ALTER TABLE attendance_shifts ADD COLUMN late_penalty_type VARCHAR(16) DEFAULT 'day'"); } catch (Exception $eLt) {}
+            }
+
             if (!empty($empIds)) {
                 $inIds = implode(',', array_map('intval', $empIds));
 
                 $attStmt = execute_query(
                     $pdo,
                     "SELECT s.*, sh.name AS shift_name,
+                            sh.start_time AS shift_start_time,
+                            sh.end_time AS shift_end_time,
+                            COALESCE(sh.break_minutes, 0) AS shift_break_minutes,
+                            COALESCE(sh.late_penalty_type, 'day') AS late_penalty_type,
                             COALESCE(sh.late_penalty_per_minute, 0) AS late_penalty_per_minute,
                             COALESCE(sh.early_leave_penalty_per_minute, 0) AS early_leave_penalty_per_minute,
                             COALESCE(sh.absence_penalty_per_day, 0) AS absence_penalty_per_day,
@@ -9608,10 +9901,41 @@ switch ($module) {
                 }
             }
 
-            // Fallback shift name if employee has a schedule or single global shift
-            $singleShiftName = null;
-            $allSh = execute_query($pdo, "SELECT name FROM attendance_shifts ORDER BY id ASC LIMIT 2")->fetchAll(PDO::FETCH_ASSOC);
-            if (count($allSh) === 1) $singleShiftName = $allSh[0]['name'];
+            $periodMonth = substr($start, 0, 7);
+            $paidMap = [];
+            if (!empty($empIds) && table_exists($pdo, 'employee_salaries')) {
+                try {
+                    $inIds = implode(',', array_map('intval', $empIds));
+                    $psStmt = execute_query($pdo, "SELECT employee_id, status, payment_date, net_salary FROM employee_salaries WHERE month = ? AND employee_id IN ($inIds)", [$periodMonth]);
+                    foreach ($psStmt->fetchAll(PDO::FETCH_ASSOC) as $pr) {
+                        $paidMap[intval($pr['employee_id'])] = $pr;
+                    }
+                } catch (Exception $ePs) {}
+            }
+
+            $unmappedDeviceUsers = [];
+            try {
+                $umStmt = execute_query(
+                    $pdo,
+                    "SELECT l.device_id, d.name AS device_name, l.device_user_id, COUNT(*) AS logs_count
+                     FROM attendance_logs l
+                     LEFT JOIN attendance_device_users adu ON adu.device_id = l.device_id AND adu.device_user_id = l.device_user_id
+                     LEFT JOIN attendance_devices d ON d.id = l.device_id
+                     WHERE l.check_time BETWEEN ? AND ?
+                       AND adu.id IS NULL
+                       AND l.device_user_id IS NOT NULL AND l.device_user_id <> ''
+                     GROUP BY l.device_id, d.name, l.device_user_id
+                     ORDER BY logs_count DESC",
+                    [$start . ' 00:00:00', $end . ' 23:59:59']
+                );
+                $unmappedDeviceUsers = $umStmt->fetchAll(PDO::FETCH_ASSOC);
+            } catch (Exception $eUm) {}
+
+            // Fallback shift row if employee has a default or single global shift
+            $singleShiftRow = null;
+            $allSh = execute_query($pdo, "SELECT * FROM attendance_shifts ORDER BY id ASC LIMIT 2")->fetchAll(PDO::FETCH_ASSOC);
+            if (count($allSh) === 1) $singleShiftRow = $allSh[0];
+            $singleShiftName = $singleShiftRow['name'] ?? null;
 
             $resultRows = [];
             $seq = 1;
@@ -9626,6 +9950,7 @@ switch ($module) {
                 $lateDays = 0;
                 $absentDays = 0;
                 $holidayDays = 0;
+                $leaveDays = 0;
                 $lateMinutes = 0;
                 $earlyMinutes = 0;
                 $overtimeMinutes = 0;
@@ -9634,6 +9959,7 @@ switch ($module) {
                 $earlyPenalty = 0.0;
                 $absencePenalty = 0.0;
                 $overtimeBonus = 0.0;
+                $lastShiftMeta = null;
 
                 foreach ($rowsForEmp as $ar) {
                     $st = strtolower((string)($ar['status'] ?? ''));
@@ -9641,25 +9967,50 @@ switch ($module) {
                         $holidayDays++;
                         continue;
                     }
+                    if ($st === 'leave') {
+                        $leaveDays++;
+                        continue;
+                    }
                     $isAbs = intval($ar['is_absent'] ?? 0);
                     $lm = intval($ar['late_minutes'] ?? 0);
                     $em = intval($ar['early_leave_minutes'] ?? 0);
                     $om = intval($ar['overtime_minutes'] ?? 0);
+                    $dayLateFlag = 0;
 
                     if ($isAbs === 1 || $st === 'absent') {
                         $absentDays++;
-                        $absencePenalty += floatval($ar['absence_penalty_per_day'] ?? 0);
                     } else {
                         $presentDays++;
-                        if ($lm > 0) $lateDays++;
+                        if ($lm > 0) {
+                            $lateDays++;
+                            $dayLateFlag = 1;
+                        }
                     }
                     $lateMinutes += $lm;
                     $earlyMinutes += $em;
                     $overtimeMinutes += $om;
 
-                    $latePenalty   += $lm * floatval($ar['late_penalty_per_minute'] ?? 0);
-                    $earlyPenalty  += $em * floatval($ar['early_leave_penalty_per_minute'] ?? 0);
-                    $overtimeBonus += ($om / 60.0) * floatval($ar['overtime_rate_per_hour'] ?? 0);
+                    $dayShift = [
+                        'start_time' => $ar['shift_start_time'] ?? ($singleShiftRow['start_time'] ?? '09:00:00'),
+                        'end_time' => $ar['shift_end_time'] ?? ($singleShiftRow['end_time'] ?? '17:00:00'),
+                        'break_minutes' => $ar['shift_break_minutes'] ?? ($singleShiftRow['break_minutes'] ?? 0),
+                        'late_penalty_type' => $ar['late_penalty_type'] ?? ($singleShiftRow['late_penalty_type'] ?? 'day'),
+                        'late_penalty_per_minute' => $ar['late_penalty_per_minute'] ?? 0,
+                        'early_leave_penalty_per_minute' => $ar['early_leave_penalty_per_minute'] ?? 0,
+                        'absence_penalty_per_day' => $ar['absence_penalty_per_day'] ?? 0,
+                        'overtime_rate_per_hour' => $ar['overtime_rate_per_hour'] ?? 0,
+                    ];
+                    $fin = attendance_calc_shift_financials($baseSalary, $dayShift, $dayLateFlag, $lm, $em, ($isAbs === 1 || $st === 'absent') ? 1 : 0, $om);
+                    $lastShiftMeta = $fin;
+
+                    $latePenalty    += $fin['late_penalty'];
+                    $earlyPenalty   += $fin['early_penalty'];
+                    $absencePenalty += $fin['absence_penalty'];
+                    $overtimeBonus  += $fin['overtime_bonus'];
+                }
+
+                if ($lastShiftMeta === null) {
+                    $lastShiftMeta = attendance_calc_shift_financials($baseSalary, $singleShiftRow, 0, 0, 0, 0, 0);
                 }
 
                 $latePenalty    = round($latePenalty, 2);
@@ -9671,31 +10022,45 @@ switch ($module) {
                 $additionItems  = [];
 
                 if ($absencePenalty > 0) {
+                    $absMult = $lastShiftMeta['absence_rate'];
+                    $totAbsDaysEq = round($absentDays * $absMult, 2);
                     $deductionItems[] = [
                         'category' => 'absence',
-                        'reason'   => "خصم غياب ({$absentDays} يوم)",
+                        'reason'   => "خصم غياب ({$absentDays} يوم × {$absMult} = {$totAbsDaysEq} يوم)",
                         'amount'   => $absencePenalty
                     ];
                 }
                 if ($latePenalty > 0) {
+                    $lType = $lastShiftMeta['late_type'];
+                    $lRate = $lastShiftMeta['late_rate'];
+                    if ($lType === 'day') {
+                        $totLateDaysEq = round($lateDays * $lRate, 2);
+                        $lateReason = "خصم تأخير ({$lateDays} يوم تأخير × {$lRate} = {$totLateDaysEq} يوم)";
+                    } else {
+                        $lateHrs = round($lateMinutes / 60.0, 2);
+                        $lateReason = "خصم تأخير ({$lateHrs} ساعة × {$lRate})";
+                    }
                     $deductionItems[] = [
                         'category' => 'late',
-                        'reason'   => "خصم تأخير ({$lateMinutes} دقيقة)",
+                        'reason'   => $lateReason,
                         'amount'   => $latePenalty
                     ];
                 }
                 if ($earlyPenalty > 0) {
+                    $eRate = $lastShiftMeta['early_rate'];
+                    $earlyHrs = round($earlyMinutes / 60.0, 2);
                     $deductionItems[] = [
                         'category' => 'early_leave',
-                        'reason'   => "خصم خروج مبكر ({$earlyMinutes} دقيقة)",
+                        'reason'   => "خصم خروج مبكر ({$earlyHrs} ساعة × {$eRate})",
                         'amount'   => $earlyPenalty
                     ];
                 }
                 if ($overtimeBonus > 0) {
+                    $otRate = $lastShiftMeta['overtime_rate'];
                     $otHrs = round($overtimeMinutes / 60.0, 2);
                     $additionItems[] = [
                         'category' => 'overtime',
-                        'reason'   => "وقت إضافي ({$otHrs} ساعة)",
+                        'reason'   => "وقت إضافي ({$otHrs} ساعة × {$otRate})",
                         'amount'   => $overtimeBonus
                     ];
                 }
@@ -9752,9 +10117,12 @@ switch ($module) {
                     'device_name'         => $emp['device_name'] ?: '-',
                     'shift_name'          => $shiftName,
                     'base_salary'         => $baseSalary,
+                    'daily_wage'          => $lastShiftMeta['daily_wage'] ?? round($baseSalary / 30.0, 2),
+                    'hourly_wage'         => $lastShiftMeta['hourly_wage'] ?? round(($baseSalary / 30.0) / 8.0, 2),
                     'present_days'        => $presentDays,
                     'absent_days'         => $absentDays,
                     'holiday_days'        => $holidayDays,
+                    'leave_days'          => $leaveDays,
                     'late_days'           => $lateDays,
                     'late_minutes'        => $lateMinutes,
                     'early_leave_minutes' => $earlyMinutes,
@@ -9765,6 +10133,8 @@ switch ($module) {
                     'total_deductions'    => $totalDeductions,
                     'total_additions'     => $totalAdditions,
                     'net_salary'          => $netSalary,
+                    'salary_status'       => $paidMap[$eid]['status'] ?? 'pending',
+                    'paid_at'             => $paidMap[$eid]['payment_date'] ?? null,
                 ];
             }
 
@@ -9772,6 +10142,7 @@ switch ($module) {
                 'success' => true,
                 'data' => [
                     'rows' => $resultRows,
+                    'unmapped_device_users' => $unmappedDeviceUsers,
                     'totals' => [
                         'employees_count'  => count($resultRows),
                         'base_salary'      => round($totBase, 2),
@@ -9786,10 +10157,102 @@ switch ($module) {
                     'meta' => [
                         'start_date' => $start,
                         'end_date'   => $end,
+                        'month'      => $periodMonth,
                         'count'      => count($resultRows),
                     ]
                 ]
             ], JSON_UNESCAPED_UNICODE);
+            break;
+        }
+
+        if ($action === 'payEmployeeSalary') {
+            check_permission_or_die($pdo, 'employees', 'edit');
+            $employee_id = intval($input['employee_id'] ?? 0);
+            $treasury_id = intval($input['treasury_id'] ?? 0);
+            $month       = trim((string)($input['month'] ?? date('Y-m')));
+            $base_salary = round(floatval($input['base_salary'] ?? 0), 2);
+            $deductions  = round(floatval($input['total_deductions'] ?? 0), 2);
+            $bonuses     = round(floatval($input['total_additions'] ?? 0), 2);
+            $net_salary  = round(floatval($input['net_salary'] ?? 0), 2);
+            $notes       = trim((string)($input['notes'] ?? ''));
+
+            if (!$employee_id || !$treasury_id) {
+                echo json_encode(['success' => false, 'message' => 'يرجى تحديد الموظف والخزينة.']);
+                break;
+            }
+            if ($net_salary < 0) {
+                echo json_encode(['success' => false, 'message' => 'صافي الراتب لا يمكن أن يكون سالباً.']);
+                break;
+            }
+
+            $empRow = execute_query($pdo, "SELECT id, name FROM employees WHERE id = ? LIMIT 1", [$employee_id])->fetch(PDO::FETCH_ASSOC);
+            if (!$empRow) { echo json_encode(['success' => false, 'message' => 'الموظف غير موجود.']); break; }
+
+            $existing = execute_query($pdo, "SELECT id, status FROM employee_salaries WHERE employee_id = ? AND month = ? LIMIT 1", [$employee_id, $month])->fetch(PDO::FETCH_ASSOC);
+            if ($existing && ($existing['status'] ?? '') === 'paid') {
+                echo json_encode(['success' => false, 'message' => "تم صرف راتب {$empRow['name']} لشهر {$month} بالفعل."]);
+                break;
+            }
+
+            $pdo->beginTransaction();
+            try {
+                execute_query(
+                    $pdo,
+                    "INSERT INTO employee_salaries (employee_id, month, base_salary, deductions, bonuses, net_salary, status, payment_date, treasury_id)
+                     VALUES (?, ?, ?, ?, ?, ?, 'paid', NOW(), ?)
+                     ON DUPLICATE KEY UPDATE
+                       base_salary = VALUES(base_salary),
+                       deductions = VALUES(deductions),
+                       bonuses = VALUES(bonuses),
+                       net_salary = VALUES(net_salary),
+                       status = 'paid',
+                       payment_date = NOW(),
+                       treasury_id = VALUES(treasury_id)",
+                    [$employee_id, $month, $base_salary, $deductions, $bonuses, $net_salary, $treasury_id]
+                );
+
+                if ($net_salary > 0) {
+                    execute_query($pdo, "UPDATE treasuries SET current_balance = current_balance - ? WHERE id = ?", [$net_salary, $treasury_id]);
+                    $txType = pick_allowed_enum($pdo, 'transactions', 'type', 'salary', ['salary', 'expense', 'payment_out', 'payment']);
+                    $relType = pick_allowed_enum($pdo, 'transactions', 'related_to_type', 'employee', ['employee', 'none']);
+                    $txDet = [
+                        'subtype' => 'employee_salary',
+                        'employee_id' => $employee_id,
+                        'employee_name' => $empRow['name'],
+                        'month' => $month,
+                        'base_salary' => $base_salary,
+                        'deductions' => $deductions,
+                        'bonuses' => $bonuses,
+                        'net_salary' => $net_salary,
+                        'notes' => $notes ?: "صرف راتب {$empRow['name']} عن شهر {$month}"
+                    ];
+                    $hasCat = column_exists($pdo, 'transactions', 'category');
+                    if ($hasCat) {
+                        execute_query(
+                            $pdo,
+                            "INSERT INTO transactions (type, treasury_id, related_to_type, related_to_id, amount, transaction_date, details, category) VALUES (?, ?, ?, ?, ?, NOW(), ?, 'salaries')",
+                            [$txType, $treasury_id, $relType, $employee_id, -$net_salary, json_encode($txDet, JSON_UNESCAPED_UNICODE)]
+                        );
+                    } else {
+                        execute_query(
+                            $pdo,
+                            "INSERT INTO transactions (type, treasury_id, related_to_type, related_to_id, amount, transaction_date, details) VALUES (?, ?, ?, ?, ?, NOW(), ?)",
+                            [$txType, $treasury_id, $relType, $employee_id, -$net_salary, json_encode($txDet, JSON_UNESCAPED_UNICODE)]
+                        );
+                    }
+                }
+
+                // Mark pending employee_transactions for this month as deducted
+                if (table_exists($pdo, 'employee_transactions')) {
+                    execute_query($pdo, "UPDATE employee_transactions SET status = 'deducted' WHERE employee_id = ? AND status = 'pending' AND DATE_FORMAT(date, '%Y-%m') <= ?", [$employee_id, $month]);
+                }
+
+                $pdo->commit();
+                echo json_encode(['success' => true, 'message' => "تم اعتماد وصرف راتب {$empRow['name']} ({$net_salary} ج.م) بنجاح."], JSON_UNESCAPED_UNICODE);
+            } catch (Exception $ePay) {
+                if ($pdo->inTransaction()) $pdo->rollBack();
+                echo json_encode(['success' => false, 'message' => 'فشل صرف الراتب: ' . $ePay->getMessage()]);
+            }
             break;
         }
 
@@ -19893,24 +20356,40 @@ switch ($module) {
                     }
 
                     try {
+                        $empSalById = [];
+                        foreach ($employees as $emTmp) {
+                            $empSalById[intval($emTmp['id'])] = floatval($emTmp['salary'] ?? 0);
+                        }
+                        if (!column_exists($pdo, 'attendance_shifts', 'late_penalty_type')) {
+                            try { execute_query($pdo, "ALTER TABLE attendance_shifts ADD COLUMN late_penalty_type VARCHAR(16) DEFAULT 'day'"); } catch (Exception $eLt) {}
+                        }
                         $attendanceStmt = execute_query(
                             $pdo,
-                            "SELECT s.employee_id,
-                                    SUM(s.late_minutes * sh.late_penalty_per_minute) AS late_penalty,
-                                    SUM(s.early_leave_minutes * sh.early_leave_penalty_per_minute) AS early_penalty,
-                                    SUM(s.is_absent * sh.absence_penalty_per_day) AS absence_penalty,
-                                    SUM((s.overtime_minutes / 60) * sh.overtime_rate_per_hour) AS overtime_bonus
+                            "SELECT s.employee_id, s.status, s.is_absent, s.late_minutes, s.early_leave_minutes, s.overtime_minutes,
+                                    sh.start_time, sh.end_time, COALESCE(sh.break_minutes, 0) AS break_minutes,
+                                    COALESCE(sh.late_penalty_type, 'day') AS late_penalty_type,
+                                    COALESCE(sh.late_penalty_per_minute, 0) AS late_penalty_per_minute,
+                                    COALESCE(sh.early_leave_penalty_per_minute, 0) AS early_leave_penalty_per_minute,
+                                    COALESCE(sh.absence_penalty_per_day, 0) AS absence_penalty_per_day,
+                                    COALESCE(sh.overtime_rate_per_hour, 0) AS overtime_rate_per_hour
                              FROM attendance_daily_summary s
                              LEFT JOIN attendance_shifts sh ON sh.id = s.shift_id
-                             WHERE s.work_date BETWEEN ? AND ?
-                             GROUP BY s.employee_id",
+                             WHERE s.work_date BETWEEN ? AND ?",
                             [$monthStart, $monthEnd]
                         );
                         foreach ($attendanceStmt->fetchAll(PDO::FETCH_ASSOC) as $row) {
-                            $attendanceMap[intval($row['employee_id'])] = [
-                                'deductions' => floatval($row['late_penalty'] ?? 0) + floatval($row['early_penalty'] ?? 0) + floatval($row['absence_penalty'] ?? 0),
-                                'bonuses' => floatval($row['overtime_bonus'] ?? 0)
-                            ];
+                            $eid = intval($row['employee_id']);
+                            $st = strtolower((string)($row['status'] ?? ''));
+                            if ($st === 'holiday') continue;
+                            $isAbs = (intval($row['is_absent'] ?? 0) === 1 || $st === 'absent') ? 1 : 0;
+                            $lm = intval($row['late_minutes'] ?? 0);
+                            $em = intval($row['early_leave_minutes'] ?? 0);
+                            $om = intval($row['overtime_minutes'] ?? 0);
+                            $lateDayFlag = ($isAbs === 0 && $lm > 0) ? 1 : 0;
+                            $fin = attendance_calc_shift_financials($empSalById[$eid] ?? 0.0, $row, $lateDayFlag, $lm, $em, $isAbs, $om);
+                            if (!isset($attendanceMap[$eid])) $attendanceMap[$eid] = ['deductions' => 0.0, 'bonuses' => 0.0];
+                            $attendanceMap[$eid]['deductions'] += $fin['late_penalty'] + $fin['early_penalty'] + $fin['absence_penalty'];
+                            $attendanceMap[$eid]['bonuses'] += $fin['overtime_bonus'];
                         }
                     } catch (Exception $e) {
                         $attendanceMap = [];
@@ -20001,9 +20480,14 @@ switch ($module) {
                     }
                 }
 
+                if (!column_exists($pdo, 'attendance_shifts', 'late_penalty_type')) {
+                    try { execute_query($pdo, "ALTER TABLE attendance_shifts ADD COLUMN late_penalty_type VARCHAR(16) DEFAULT 'day'"); } catch (Exception $eLt) {}
+                }
                 $attendanceStmt = execute_query(
                     $pdo,
                     "SELECT s.*, sh.name as shift_name,
+                            sh.start_time, sh.end_time, COALESCE(sh.break_minutes, 0) AS break_minutes,
+                            COALESCE(sh.late_penalty_type, 'day') AS late_penalty_type,
                             sh.late_penalty_per_minute, sh.early_leave_penalty_per_minute,
                             sh.absence_penalty_per_day, sh.overtime_rate_per_hour
                      FROM attendance_daily_summary s
@@ -20026,22 +20510,29 @@ switch ($module) {
                 $earlyPenalty = 0;
                 $absencePenalty = 0;
                 $overtimeBonus = 0;
+                $empBaseSal = floatval($employee['salary'] ?? 0);
 
                 foreach ($attendanceRows as $row) {
-                    $lateMinutes += intval($row['late_minutes'] ?? 0);
-                    $earlyMinutes += intval($row['early_leave_minutes'] ?? 0);
-                    $overtimeMinutes += intval($row['overtime_minutes'] ?? 0);
-                    $absentDays += intval($row['is_absent'] ?? 0);
-
                     $status = $row['status'] ?? '';
+                    if ($status === 'holiday') { $holidayDays++; continue; }
+                    $isAbs = (intval($row['is_absent'] ?? 0) === 1 || $status === 'absent') ? 1 : 0;
+                    $lm = intval($row['late_minutes'] ?? 0);
+                    $em = intval($row['early_leave_minutes'] ?? 0);
+                    $om = intval($row['overtime_minutes'] ?? 0);
+                    $lateMinutes += $lm;
+                    $earlyMinutes += $em;
+                    $overtimeMinutes += $om;
+                    $absentDays += $isAbs;
+
                     if ($status === 'present') $presentDays++;
                     if ($status === 'late') $lateDays++;
-                    if ($status === 'holiday') $holidayDays++;
 
-                    $latePenalty += floatval($row['late_minutes'] ?? 0) * floatval($row['late_penalty_per_minute'] ?? 0);
-                    $earlyPenalty += floatval($row['early_leave_minutes'] ?? 0) * floatval($row['early_leave_penalty_per_minute'] ?? 0);
-                    $absencePenalty += floatval($row['is_absent'] ?? 0) * floatval($row['absence_penalty_per_day'] ?? 0);
-                    $overtimeBonus += (floatval($row['overtime_minutes'] ?? 0) / 60) * floatval($row['overtime_rate_per_hour'] ?? 0);
+                    $lateDayFlag = ($isAbs === 0 && $lm > 0) ? 1 : 0;
+                    $fin = attendance_calc_shift_financials($empBaseSal, $row, $lateDayFlag, $lm, $em, $isAbs, $om);
+                    $latePenalty += $fin['late_penalty'];
+                    $earlyPenalty += $fin['early_penalty'];
+                    $absencePenalty += $fin['absence_penalty'];
+                    $overtimeBonus += $fin['overtime_bonus'];
                 }
 
                 $txStmt = execute_query(

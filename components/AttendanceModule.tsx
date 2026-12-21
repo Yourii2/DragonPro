@@ -33,6 +33,8 @@ const AttendanceModule: React.FC<AttendanceModuleProps> = ({ initialTab }) => {
   const [shifts, setShifts] = useState<any[]>([]);
   const [schedules, setSchedules] = useState<any[]>([]);
   const [holidays, setHolidays] = useState<any[]>([]);
+  const [leaves, setLeaves] = useState<any[]>([]);
+  const [treasuries, setTreasuries] = useState<any[]>([]);
   const [logs, setLogs] = useState<any[]>([]);
   const [summaries, setSummaries] = useState<any[]>([]);
 
@@ -85,10 +87,11 @@ const AttendanceModule: React.FC<AttendanceModuleProps> = ({ initialTab }) => {
     break_minutes: '0',
     grace_in_minutes: '0',
     grace_out_minutes: '0',
-    late_penalty_per_minute: '0',
-    early_leave_penalty_per_minute: '0',
-    absence_penalty_per_day: '0',
-    overtime_rate_per_hour: '0',
+    late_penalty_type: 'day',
+    late_penalty_per_minute: '0.5',
+    early_leave_penalty_per_minute: '1',
+    absence_penalty_per_day: '1',
+    overtime_rate_per_hour: '1.5',
     is_night_shift: false,
     weekly_off_days: [] as number[]
   });
@@ -102,14 +105,32 @@ const AttendanceModule: React.FC<AttendanceModuleProps> = ({ initialTab }) => {
   });
 
   const [holidayForm, setHolidayForm] = useState({ name: '', holiday_date: '', is_paid: true });
+  const [leaveForm, setLeaveForm] = useState({
+    employee_id: '',
+    leave_type: 'annual',
+    leave_date: formatLocalDate(),
+    permission_minutes: '0',
+    is_paid: true,
+    notes: ''
+  });
 
   const [logRange, setLogRange] = useState({ start_date: getFirstDayOfMonth(), end_date: formatLocalDate() });
+  const [logEmpFilter, setLogEmpFilter] = useState('');
+  const [manualLogForm, setManualLogForm] = useState({
+    employee_id: '',
+    check_date: formatLocalDate(),
+    check_time: '10:00',
+    direction: 'in'
+  });
   const [summaryRange, setSummaryRange] = useState({ start_date: getFirstDayOfMonth(), end_date: formatLocalDate() });
+  const [summaryEmpFilter, setSummaryEmpFilter] = useState('');
   const [salaryMonth, setSalaryMonth] = useState(formatLocalDate().slice(0, 7));
   const [salaryRange, setSalaryRange] = useState({ start_date: getFirstDayOfMonth(), end_date: formatLocalDate() });
   const [salaryRows, setSalaryRows] = useState<any[]>([]);
   const [salaryTotals, setSalaryTotals] = useState<any>({});
+  const [unmappedDeviceUsers, setUnmappedDeviceUsers] = useState<any[]>([]);
   const [salaryLoading, setSalaryLoading] = useState(false);
+  const [hikSyncTimeLoading, setHikSyncTimeLoading] = useState(false);
   const [importDeviceId, setImportDeviceId] = useState('');
   const [scanConfig, setScanConfig] = useState({
     network: '192.168.1',
@@ -161,7 +182,7 @@ const AttendanceModule: React.FC<AttendanceModuleProps> = ({ initialTab }) => {
 
   const fetchAll = async () => {
     try {
-      const [empRes, workerRes, devRes, devUserRes, devWorkerRes, shiftRes, schedRes, holidayRes] = await Promise.all([
+      const [empRes, workerRes, devRes, devUserRes, devWorkerRes, shiftRes, schedRes, holidayRes, leaveRes, treasRes] = await Promise.all([
         fetch(`${API_BASE_PATH}/api.php?module=employees&action=getAll`).then(r => r.json()),
         fetch(`${API_BASE_PATH}/api.php?module=workers&action=getAll`).then(r => r.json()),
         fetch(`${API_BASE_PATH}/api.php?module=attendance_devices&action=getAll`).then(r => r.json()),
@@ -169,7 +190,9 @@ const AttendanceModule: React.FC<AttendanceModuleProps> = ({ initialTab }) => {
         fetch(`${API_BASE_PATH}/api.php?module=attendance_device_workers&action=getAll`).then(r => r.json()),
         fetch(`${API_BASE_PATH}/api.php?module=attendance_shifts&action=getAll`).then(r => r.json()),
         fetch(`${API_BASE_PATH}/api.php?module=attendance_schedules&action=getAll`).then(r => r.json()),
-        fetch(`${API_BASE_PATH}/api.php?module=attendance_holidays&action=getAll`).then(r => r.json())
+        fetch(`${API_BASE_PATH}/api.php?module=attendance_holidays&action=getAll`).then(r => r.json()),
+        fetch(`${API_BASE_PATH}/api.php?module=attendance_leaves&action=getAll`).then(r => r.json()).catch(() => ({ success: false, data: [] })),
+        fetch(`${API_BASE_PATH}/api.php?module=treasuries&action=getAll`).then(r => r.json()).catch(() => ({ success: false, data: [] }))
       ]);
 
       setEmployees(empRes.success ? empRes.data : []);
@@ -180,6 +203,8 @@ const AttendanceModule: React.FC<AttendanceModuleProps> = ({ initialTab }) => {
       setShifts(shiftRes.success ? shiftRes.data : []);
       setSchedules(schedRes.success ? schedRes.data : []);
       setHolidays(holidayRes.success ? holidayRes.data : []);
+      setLeaves(leaveRes.success ? leaveRes.data : []);
+      setTreasuries(treasRes.success ? treasRes.data : []);
     } catch (error) {
       Swal.fire('خطأ', 'تعذر تحميل بيانات البصمة.', 'error');
     }
@@ -354,9 +379,11 @@ const AttendanceModule: React.FC<AttendanceModuleProps> = ({ initialTab }) => {
       if (data && data.success && data.data) {
         setSalaryRows(data.data.rows || []);
         setSalaryTotals(data.data.totals || {});
+        setUnmappedDeviceUsers(data.data.unmapped_device_users || []);
       } else {
         setSalaryRows([]);
         setSalaryTotals({});
+        setUnmappedDeviceUsers([]);
         Swal.fire('تنبيه', data?.message || 'تعذر تحميل رواتب الموظفين.', 'info');
       }
     } catch (e) {
@@ -454,10 +481,11 @@ const AttendanceModule: React.FC<AttendanceModuleProps> = ({ initialTab }) => {
       break_minutes: '0',
       grace_in_minutes: '0',
       grace_out_minutes: '0',
-      late_penalty_per_minute: '0',
-      early_leave_penalty_per_minute: '0',
-      absence_penalty_per_day: '0',
-      overtime_rate_per_hour: '0',
+      late_penalty_type: 'day',
+      late_penalty_per_minute: '0.5',
+      early_leave_penalty_per_minute: '1',
+      absence_penalty_per_day: '1',
+      overtime_rate_per_hour: '1.5',
       is_night_shift: false,
       weekly_off_days: []
     });
@@ -477,6 +505,7 @@ const AttendanceModule: React.FC<AttendanceModuleProps> = ({ initialTab }) => {
       break_minutes: String(s.break_minutes ?? 0),
       grace_in_minutes: String(s.grace_in_minutes ?? 0),
       grace_out_minutes: String(s.grace_out_minutes ?? 0),
+      late_penalty_type: s.late_penalty_type === 'hour' ? 'hour' : 'day',
       late_penalty_per_minute: String(s.late_penalty_per_minute ?? 0),
       early_leave_penalty_per_minute: String(s.early_leave_penalty_per_minute ?? 0),
       absence_penalty_per_day: String(s.absence_penalty_per_day ?? 0),
@@ -525,6 +554,258 @@ const AttendanceModule: React.FC<AttendanceModuleProps> = ({ initialTab }) => {
     }
     Swal.fire('تم', `تم ربط الموظف بالوردية على جميع أيام العمل (${workDays.length} أيام).`, 'success');
     fetchAll();
+  };
+
+  const deleteHoliday = async (id: number) => {
+    const c = await Swal.fire({ title: 'حذف العطلة', text: 'هل تريد حذف هذه العطلة؟', icon: 'warning', showCancelButton: true, confirmButtonText: 'نعم، احذف', cancelButtonText: 'إلغاء' });
+    if (!c.isConfirmed) return;
+    await handleCreate(`${API_BASE_PATH}/api.php?module=attendance_holidays&action=delete`, { id }, () => {
+      fetchAll();
+    });
+  };
+
+  const deleteLeave = async (id: number) => {
+    const c = await Swal.fire({ title: 'حذف الإجازة / الإذن', text: 'هل تريد حذف هذا السجل؟', icon: 'warning', showCancelButton: true, confirmButtonText: 'نعم، احذف', cancelButtonText: 'إلغاء' });
+    if (!c.isConfirmed) return;
+    await handleCreate(`${API_BASE_PATH}/api.php?module=attendance_leaves&action=delete`, { id }, () => {
+      fetchAll();
+    });
+  };
+
+  const handleAddManualLog = async () => {
+    if (!manualLogForm.employee_id || !manualLogForm.check_date || !manualLogForm.check_time) {
+      Swal.fire('تنبيه', 'يرجى اختيار الموظف والتاريخ والوقت.', 'warning');
+      return;
+    }
+    const mapping = deviceUsers.find((du: any) => Number(du.employee_id) === Number(manualLogForm.employee_id));
+    await handleCreate(
+      `${API_BASE_PATH}/api.php?module=attendance_logs&action=create`,
+      {
+        employee_id: Number(manualLogForm.employee_id),
+        device_id: mapping ? Number(mapping.device_id) : null,
+        device_user_id: mapping ? String(mapping.device_user_id) : null,
+        check_time: `${manualLogForm.check_date} ${manualLogForm.check_time}:00`,
+        direction: manualLogForm.direction,
+        source: 'manual',
+        raw_payload: null
+      },
+      () => {
+        Swal.fire('تم', 'تمت إضافة البصمة اليدوية بنجاح.', 'success');
+        fetchLogs();
+      }
+    );
+  };
+
+  const handleDeleteLog = async (id: number) => {
+    const c = await Swal.fire({ title: 'حذف الحركة', text: 'هل تريد حذف حركة البصمة هذه؟', icon: 'warning', showCancelButton: true, confirmButtonText: 'نعم، احذف', cancelButtonText: 'إلغاء' });
+    if (!c.isConfirmed) return;
+    await handleCreate(`${API_BASE_PATH}/api.php?module=attendance_logs&action=delete`, { id }, () => {
+      fetchLogs();
+    });
+  };
+
+  const exportSummaryExcel = async () => {
+    const rowsToExport = summaryEmpFilter
+      ? summaries.filter((s: any) => Number(s.employee_id) === Number(summaryEmpFilter))
+      : summaries;
+    if (!rowsToExport.length) {
+      Swal.fire('تنبيه', 'لا توجد بيانات ملخص لتصديرها.', 'info');
+      return;
+    }
+    try {
+      const wb = new ExcelJS.Workbook();
+      const ws = wb.addWorksheet('ملخص الحضور', { views: [{ rightToLeft: true }] });
+      ws.columns = [
+        { header: 'الموظف', key: 'employee_name', width: 22 },
+        { header: 'التاريخ', key: 'work_date', width: 14 },
+        { header: 'الدخول', key: 'first_in', width: 20 },
+        { header: 'الخروج', key: 'last_out', width: 20 },
+        { header: 'تأخير (د)', key: 'late_minutes', width: 12 },
+        { header: 'خروج مبكر (د)', key: 'early_leave_minutes', width: 14 },
+        { header: 'إضافي (د)', key: 'overtime_minutes', width: 12 },
+        { header: 'الحالة', key: 'status', width: 14 },
+      ];
+      ws.getRow(1).font = { bold: true };
+      rowsToExport.forEach((s: any) => {
+        ws.addRow({
+          employee_name: s.employee_name,
+          work_date: s.work_date,
+          first_in: s.first_in || '-',
+          last_out: s.last_out || '-',
+          late_minutes: s.late_minutes || 0,
+          early_leave_minutes: s.early_leave_minutes || 0,
+          overtime_minutes: s.overtime_minutes || 0,
+          status: s.status === 'present' ? 'حاضر' : s.status === 'late' ? 'متأخر' : s.status === 'absent' ? 'غائب' : s.status === 'leave' ? 'إجازة معتمدة' : s.status === 'holiday' ? 'إجازة' : s.status,
+        });
+      });
+      const buf = await wb.xlsx.writeBuffer();
+      const blob = new Blob([buf], { type: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet' });
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement('a');
+      a.href = url;
+      a.download = `ملخص_الحضور_${summaryRange.start_date}_إلى_${summaryRange.end_date}.xlsx`;
+      document.body.appendChild(a);
+      a.click();
+      document.body.removeChild(a);
+      URL.revokeObjectURL(url);
+    } catch {
+      Swal.fire('خطأ', 'تعذر تصدير ملف الإكسيل.', 'error');
+    }
+  };
+
+  const handleHikSyncTime = async () => {
+    if (!hikDeviceId) return;
+    setHikSyncTimeLoading(true);
+    try {
+      const res = await fetch(`${API_BASE_PATH}/api.php?module=attendance_devices&action=syncTime`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ device_id: Number(hikDeviceId) })
+      });
+      const data = await res.json();
+      Swal.fire(data.success ? 'تمت المزامنة' : 'خطأ', data.message || '', data.success ? 'success' : 'error');
+    } catch {
+      Swal.fire('خطأ', 'تعذر مزامنة وقت الجهاز.', 'error');
+    } finally {
+      setHikSyncTimeLoading(false);
+    }
+  };
+
+  const handleQuickEmpTransaction = async (empRow: any) => {
+    const treasuryOpts = treasuries.map((t: any) => `<option value="${t.id}">${t.name}</option>`).join('');
+    const { value: formVals } = await Swal.fire({
+      title: `إضافة حركة مالية — ${empRow.employee_name}`,
+      html: `
+        <div style="text-align:right;font-size:12px;" dir="rtl">
+          <div style="margin-bottom:8px;">
+            <label style="display:block;font-weight:bold;margin-bottom:4px;">نوع الحركة</label>
+            <select id="swal-tx-type" style="width:100%;padding:8px;border:1px solid #cbd5e1;border-radius:8px;">
+              <option value="advance">سلفة (خصم)</option>
+              <option value="penalty">خصم / جزاء إداري</option>
+              <option value="bonus">مكافأة / حافز (زيادة)</option>
+            </select>
+          </div>
+          <div style="margin-bottom:8px;">
+            <label style="display:block;font-weight:bold;margin-bottom:4px;">المبلغ (ج.م)</label>
+            <input id="swal-tx-amt" type="number" step="0.01" min="0" placeholder="0" style="width:100%;padding:8px;border:1px solid #cbd5e1;border-radius:8px;" />
+          </div>
+          <div style="margin-bottom:8px;">
+            <label style="display:block;font-weight:bold;margin-bottom:4px;">التاريخ</label>
+            <input id="swal-tx-date" type="date" value="${salaryRange.end_date || formatLocalDate()}" style="width:100%;padding:8px;border:1px solid #cbd5e1;border-radius:8px;" />
+          </div>
+          <div style="margin-bottom:8px;">
+            <label style="display:block;font-weight:bold;margin-bottom:4px;">الخزينة (للسُلف / المكافآت الفورية)</label>
+            <select id="swal-tx-tr" style="width:100%;padding:8px;border:1px solid #cbd5e1;border-radius:8px;">
+              <option value="">بدون حركة خزينة فورية</option>
+              ${treasuryOpts}
+            </select>
+          </div>
+          <div>
+            <label style="display:block;font-weight:bold;margin-bottom:4px;">السبب / ملاحظات</label>
+            <input id="swal-tx-notes" type="text" placeholder="اكتب السبب..." style="width:100%;padding:8px;border:1px solid #cbd5e1;border-radius:8px;" />
+          </div>
+        </div>
+      `,
+      showCancelButton: true,
+      confirmButtonText: 'حفظ الحركة',
+      cancelButtonText: 'إلغاء',
+      preConfirm: () => {
+        const type = (document.getElementById('swal-tx-type') as HTMLSelectElement)?.value;
+        const amount = Number((document.getElementById('swal-tx-amt') as HTMLInputElement)?.value || 0);
+        const date = (document.getElementById('swal-tx-date') as HTMLInputElement)?.value;
+        const treasury_id = (document.getElementById('swal-tx-tr') as HTMLSelectElement)?.value;
+        const notes = (document.getElementById('swal-tx-notes') as HTMLInputElement)?.value || '';
+        if (!amount || amount <= 0) {
+          Swal.showValidationMessage('يرجى إدخال مبلغ أكبر من صفر');
+          return false;
+        }
+        return { type, amount, date, treasury_id: treasury_id ? Number(treasury_id) : null, notes };
+      }
+    });
+
+    if (!formVals) return;
+    await handleCreate(
+      `${API_BASE_PATH}/api.php?module=employee_transactions&action=create`,
+      {
+        employee_id: Number(empRow.employee_id),
+        type: formVals.type,
+        amount: formVals.amount,
+        date: formVals.date,
+        treasury_id: formVals.treasury_id,
+        notes: formVals.notes,
+        status: 'pending'
+      },
+      () => {
+        Swal.fire('تم', 'تم تسجيل الحركة وتحديث جدول الرواتب.', 'success');
+        fetchEmployeeSalaries(false);
+      }
+    );
+  };
+
+  const handlePayEmployeeSalary = async (empRow: any) => {
+    if (!treasuries.length) {
+      Swal.fire('تنبيه', 'لا توجد خزائن متاحة لصرف الراتب.', 'warning');
+      return;
+    }
+    const treasuryOpts = treasuries.map((t: any) => `<option value="${t.id}">${t.name} (الرصيد: ${Number(t.current_balance || 0).toLocaleString()} ج.م)</option>`).join('');
+    const { value: payVals } = await Swal.fire({
+      title: `اعتماد وصرف راتب — ${empRow.employee_name}`,
+      html: `
+        <div style="text-align:right;font-size:12px;" dir="rtl">
+          <div style="background:#f0fdf4;border:1px solid #86efac;border-radius:10px;padding:10px;margin-bottom:10px;">
+            <div>الراتب الأساسي: <b>${Number(empRow.base_salary || 0).toLocaleString()} ج.م</b></div>
+            <div style="color:#059669;">إجمالي الزيادات: <b>+${Number(empRow.total_additions || 0).toLocaleString()} ج.م</b></div>
+            <div style="color:#dc2626;">إجمالي الخصومات: <b>-${Number(empRow.total_deductions || 0).toLocaleString()} ج.م</b></div>
+            <div style="font-size:15px;margin-top:6px;border-top:1px solid #bbf7d0;padding-top:6px;">
+              صافي الراتب المستحق: <b style="color:#065f46;">${Number(empRow.net_salary || 0).toLocaleString()} ج.م</b>
+            </div>
+          </div>
+          <div style="margin-bottom:8px;">
+            <label style="display:block;font-weight:bold;margin-bottom:4px;">اختر الخزينة للصرف</label>
+            <select id="swal-pay-tr" style="width:100%;padding:8px;border:1px solid #cbd5e1;border-radius:8px;">
+              ${treasuryOpts}
+            </select>
+          </div>
+          <div>
+            <label style="display:block;font-weight:bold;margin-bottom:4px;">ملاحظات (اختياري)</label>
+            <input id="swal-pay-notes" type="text" placeholder="صرف راتب شهر ${salaryMonth}" style="width:100%;padding:8px;border:1px solid #cbd5e1;border-radius:8px;" />
+          </div>
+        </div>
+      `,
+      showCancelButton: true,
+      confirmButtonText: 'تأكيد وصرف الراتب',
+      confirmButtonColor: '#059669',
+      cancelButtonText: 'إلغاء',
+      preConfirm: () => {
+        const treasury_id = Number((document.getElementById('swal-pay-tr') as HTMLSelectElement)?.value || 0);
+        const notes = (document.getElementById('swal-pay-notes') as HTMLInputElement)?.value || '';
+        if (!treasury_id) {
+          Swal.showValidationMessage('يرجى اختيار الخزينة');
+          return false;
+        }
+        return { treasury_id, notes };
+      }
+    });
+
+    if (!payVals) return;
+    await handleCreate(
+      `${API_BASE_PATH}/api.php?module=attendance_summary&action=payEmployeeSalary`,
+      {
+        employee_id: Number(empRow.employee_id),
+        treasury_id: payVals.treasury_id,
+        month: salaryRange.start_date.slice(0, 7),
+        base_salary: empRow.base_salary,
+        total_deductions: empRow.total_deductions,
+        total_additions: empRow.total_additions,
+        net_salary: empRow.net_salary,
+        notes: payVals.notes
+      },
+      () => {
+        Swal.fire('تم الصرف', `تم اعتماد وصرف راتب ${empRow.employee_name} بنجاح.`, 'success');
+        fetchAll();
+        fetchEmployeeSalaries(false);
+      }
+    );
   };
 
   const handleScanNetwork = async () => {
@@ -979,14 +1260,54 @@ const AttendanceModule: React.FC<AttendanceModuleProps> = ({ initialTab }) => {
       });
       const data = await res.json();
       if (data.success) {
+        setHikDeviceUsers(prev => prev.map(u => {
+          if (String(u.employeeNo) === String(deviceUserId)) {
+            return { ...u, is_mapped: true, db_employee: { employee_id: empId, employee_name: empObj?.name || `#${empId}` } };
+          }
+          if (Number(u.db_employee?.employee_id) === empId) {
+            return { ...u, is_mapped: false, db_employee: null };
+          }
+          return u;
+        }));
+        fetchAll();
+      } else {
+        Swal.fire('خطأ', data.message || 'تعذر ربط الموظف.', 'error');
+      }
+    } catch {
+      Swal.fire('خطأ', 'تعذر الاتصال بالخادم.', 'error');
+    }
+  };
+
+  const handleHikUnmapUser = async (deviceUserId: string) => {
+    if (!hikDeviceId || !deviceUserId) return;
+    const confirm = await Swal.fire({
+      title: 'إلغاء تعيين الموظف',
+      text: `هل تريد إلغاء ربط كود البصمة #${deviceUserId} من الموظف الحالي؟`,
+      icon: 'question',
+      showCancelButton: true,
+      confirmButtonText: 'نعم، إلغاء التعيين',
+      cancelButtonText: 'تراجع'
+    });
+    if (!confirm.isConfirmed) return;
+    try {
+      const res = await fetch(`${API_BASE_PATH}/api.php?module=attendance_device_users&action=unsetForDeviceUser`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          device_id: Number(hikDeviceId),
+          device_user_id: String(deviceUserId)
+        })
+      });
+      const data = await res.json();
+      if (data.success) {
         setHikDeviceUsers(prev => prev.map(u =>
           String(u.employeeNo) === String(deviceUserId)
-            ? { ...u, is_mapped: true, db_employee: { employee_id: empId, employee_name: empObj?.name || `#${empId}` } }
+            ? { ...u, is_mapped: false, db_employee: null }
             : u
         ));
         fetchAll();
       } else {
-        Swal.fire('خطأ', data.message || 'تعذر ربط الموظف.', 'error');
+        Swal.fire('خطأ', data.message || 'تعذر إلغاء التعيين.', 'error');
       }
     } catch {
       Swal.fire('خطأ', 'تعذر الاتصال بالخادم.', 'error');
@@ -1108,7 +1429,7 @@ const AttendanceModule: React.FC<AttendanceModuleProps> = ({ initialTab }) => {
           { key: 'hikvision', label: '🔵 HikVision' },
           { key: 'shifts',     label: 'الورديات' },
           { key: 'schedules',  label: 'الجداول' },
-          { key: 'holidays',   label: 'العطلات' },
+          { key: 'holidays',   label: 'العطلات والإجازات' },
           { key: 'logs',       label: 'السجلات' },
           { key: 'summary',    label: 'الملخص' },
           { key: 'salaries',   label: '💰 رواتب الموظفين' }
@@ -1309,7 +1630,7 @@ const AttendanceModule: React.FC<AttendanceModuleProps> = ({ initialTab }) => {
                 <label className="text-[11px] text-muted">Driver Config (JSON)</label>
                 <textarea
                   className="bg-slate-50 dark:bg-slate-900 rounded-xl px-3 py-2 min-h-[90px]"
-                  placeholder='مثال: {"path":"/ISAPI/AccessControl/AcsEvent","max_results":50} أو اتركه فارغاً'
+                  placeholder='مثال: {"path":"/ISAPI/AccessControl/AcsEvent?format=json","max_results":24} أو اتركه فارغاً'
                   value={deviceForm.driver_config}
                   onChange={e => setDeviceForm({ ...deviceForm, driver_config: e.target.value })}
                 />
@@ -1714,6 +2035,16 @@ const AttendanceModule: React.FC<AttendanceModuleProps> = ({ initialTab }) => {
                 <Fingerprint size={15} className={hikPullLogsLoading ? 'animate-pulse' : ''} />
                 {hikPullLogsLoading ? 'جارٍ سحب البصمات...' : 'سحب بصمات اليوم'}
               </button>
+              <button
+                type="button"
+                className="px-4 py-2 rounded-xl bg-amber-500 hover:bg-amber-600 text-white font-black flex items-center gap-2 transition-colors"
+                onClick={handleHikSyncTime}
+                disabled={hikSyncTimeLoading || !hikDeviceId}
+                title="ضبط ساعة وتوقيت جهاز البصمة تلقائياً على التوقيت المحلي (مصر +02:00)"
+              >
+                <RefreshCw size={14} className={hikSyncTimeLoading ? 'animate-spin' : ''} />
+                {hikSyncTimeLoading ? 'جارٍ ضبط التوقيت...' : 'مزامنة توقيت الجهاز (+02:00)'}
+              </button>
             </div>
 
             {/* Status indicator */}
@@ -1811,14 +2142,28 @@ const AttendanceModule: React.FC<AttendanceModuleProps> = ({ initialTab }) => {
                               className="px-2 py-1 rounded-lg border border-slate-300 dark:border-slate-600 bg-white dark:bg-slate-800 text-xs"
                               value={u.db_employee?.employee_id ? String(u.db_employee.employee_id) : ''}
                               onChange={e => {
-                                if (e.target.value) handleHikMapUser(String(u.employeeNo), e.target.value);
+                                if (e.target.value) {
+                                  handleHikMapUser(String(u.employeeNo), e.target.value);
+                                } else if (u.is_mapped) {
+                                  handleHikUnmapUser(String(u.employeeNo));
+                                }
                               }}
                             >
-                              <option value="">{u.is_mapped ? 'تغيير الموظف...' : 'اختر الموظف للربط...'}</option>
+                              <option value="">{u.is_mapped ? '— إلغاء التعيين —' : 'اختر الموظف للربط...'}</option>
                               {employees.map(emp => (
                                 <option key={emp.id} value={String(emp.id)}>{emp.name}</option>
                               ))}
                             </select>
+                            {u.is_mapped && (
+                              <button
+                                type="button"
+                                onClick={() => handleHikUnmapUser(String(u.employeeNo))}
+                                className="px-2 py-1 rounded-lg bg-amber-100 hover:bg-amber-200 text-amber-800 font-bold text-[11px] flex items-center gap-1 transition-colors"
+                                title="إلغاء ربط الموظف بهذا الكود"
+                              >
+                                <X size={11} /> إلغاء التعيين
+                              </button>
+                            )}
                           </div>
                         </td>
                         <td className="px-3 py-2">
@@ -1961,20 +2306,33 @@ const AttendanceModule: React.FC<AttendanceModuleProps> = ({ initialTab }) => {
                 <input className="bg-slate-50 dark:bg-slate-900 rounded-xl px-3 py-2 w-full" placeholder="0" value={shiftForm.grace_out_minutes} onChange={e => setShiftForm({ ...shiftForm, grace_out_minutes: e.target.value })} />
               </div>
               <div className="space-y-1">
-                <label className="text-[11px] text-muted">خصم التأخير / دقيقة (ج.م)</label>
-                <input type="number" step="0.01" className="bg-slate-50 dark:bg-slate-900 rounded-xl px-3 py-2 w-full" placeholder="0" value={shiftForm.late_penalty_per_minute} onChange={e => setShiftForm({ ...shiftForm, late_penalty_per_minute: e.target.value })} />
+                <label className="text-[11px] text-muted">طريقة خصم التأخير</label>
+                <select
+                  className="bg-slate-50 dark:bg-slate-900 rounded-xl px-3 py-2 w-full"
+                  value={shiftForm.late_penalty_type}
+                  onChange={e => setShiftForm({ ...shiftForm, late_penalty_type: e.target.value })}
+                >
+                  <option value="day">باليوم (مثلاً 0.5 = نص يوم)</option>
+                  <option value="hour">بالساعة (الساعة بكام ساعة)</option>
+                </select>
               </div>
               <div className="space-y-1">
-                <label className="text-[11px] text-muted">خصم خروج مبكر / دقيقة (ج.م)</label>
-                <input type="number" step="0.01" className="bg-slate-50 dark:bg-slate-900 rounded-xl px-3 py-2 w-full" placeholder="0" value={shiftForm.early_leave_penalty_per_minute} onChange={e => setShiftForm({ ...shiftForm, early_leave_penalty_per_minute: e.target.value })} />
+                <label className="text-[11px] text-muted">
+                  {shiftForm.late_penalty_type === 'day' ? 'خصم التأخير (باليوم — مثلاً 0.5)' : 'خصم التأخير (الساعة بكام ساعة)'}
+                </label>
+                <input type="number" step="0.25" className="bg-slate-50 dark:bg-slate-900 rounded-xl px-3 py-2 w-full" placeholder={shiftForm.late_penalty_type === 'day' ? '0.5' : '1.5'} value={shiftForm.late_penalty_per_minute} onChange={e => setShiftForm({ ...shiftForm, late_penalty_per_minute: e.target.value })} />
               </div>
               <div className="space-y-1">
-                <label className="text-[11px] text-muted">خصم الغياب / يوم (ج.م)</label>
-                <input type="number" step="0.01" className="bg-slate-50 dark:bg-slate-900 rounded-xl px-3 py-2 w-full" placeholder="0" value={shiftForm.absence_penalty_per_day} onChange={e => setShiftForm({ ...shiftForm, absence_penalty_per_day: e.target.value })} />
+                <label className="text-[11px] text-muted">خصم خروج مبكر (الساعة بكام ساعة)</label>
+                <input type="number" step="0.25" className="bg-slate-50 dark:bg-slate-900 rounded-xl px-3 py-2 w-full" placeholder="1.5" value={shiftForm.early_leave_penalty_per_minute} onChange={e => setShiftForm({ ...shiftForm, early_leave_penalty_per_minute: e.target.value })} />
               </div>
               <div className="space-y-1">
-                <label className="text-[11px] text-muted">سعر الإضافي / ساعة (ج.م)</label>
-                <input type="number" step="0.01" className="bg-slate-50 dark:bg-slate-900 rounded-xl px-3 py-2 w-full" placeholder="0" value={shiftForm.overtime_rate_per_hour} onChange={e => setShiftForm({ ...shiftForm, overtime_rate_per_hour: e.target.value })} />
+                <label className="text-[11px] text-muted">خصم الغياب (اليوم بكام يوم)</label>
+                <input type="number" step="0.25" className="bg-slate-50 dark:bg-slate-900 rounded-xl px-3 py-2 w-full" placeholder="1" value={shiftForm.absence_penalty_per_day} onChange={e => setShiftForm({ ...shiftForm, absence_penalty_per_day: e.target.value })} />
+              </div>
+              <div className="space-y-1 col-span-2">
+                <label className="text-[11px] text-muted">سعر الإضافي (الساعة بكام ساعة)</label>
+                <input type="number" step="0.25" className="bg-slate-50 dark:bg-slate-900 rounded-xl px-3 py-2 w-full" placeholder="1.5" value={shiftForm.overtime_rate_per_hour} onChange={e => setShiftForm({ ...shiftForm, overtime_rate_per_hour: e.target.value })} />
               </div>
               <div className="space-y-1 col-span-2">
                 <label className="text-[11px] text-muted">أيام العطلة الأسبوعية</label>
@@ -2049,8 +2407,8 @@ const AttendanceModule: React.FC<AttendanceModuleProps> = ({ initialTab }) => {
                       <td className="px-3 py-2">{String(s.start_time || '').slice(0, 5)} - {String(s.end_time || '').slice(0, 5)}</td>
                       <td className="px-3 py-2">{s.grace_in_minutes}/{s.grace_out_minutes} د</td>
                       <td className="px-3 py-2 text-[11px]">
-                        <div>تأخير: {s.late_penalty_per_minute} ج/د</div>
-                        <div>غياب: {s.absence_penalty_per_day} ج/يوم • إضافي: {s.overtime_rate_per_hour} ج/س</div>
+                        <div>تأخير: {s.late_penalty_per_minute} {s.late_penalty_type === 'hour' ? 'ساعة/ساعة' : 'يوم'} • خروج مبكر: {s.early_leave_penalty_per_minute} س/س</div>
+                        <div>غياب: {s.absence_penalty_per_day} يوم • إضافي: {s.overtime_rate_per_hour} س/س</div>
                       </td>
                       <td className="px-3 py-2">
                         {(s.weekly_off_days || '')
@@ -2176,116 +2534,285 @@ const AttendanceModule: React.FC<AttendanceModuleProps> = ({ initialTab }) => {
       )}
 
       {activeTab === 'holidays' && (
-        <div className="grid grid-cols-1 lg:grid-cols-2 gap-6">
-          <div className="p-6 rounded-3xl border border-card shadow-sm card" style={{ backgroundColor: 'var(--card-bg)', color: 'var(--text)' }}>
-            <h3 className="font-black mb-4">إضافة عطلة</h3>
-            <div className="grid grid-cols-2 gap-3 text-xs">
-              <div className="space-y-1">
-                <label className="text-[11px] text-muted">اسم العطلة</label>
-                <input className="bg-slate-50 dark:bg-slate-900 rounded-xl px-3 py-2" placeholder="اسم العطلة" value={holidayForm.name} onChange={e => setHolidayForm({ ...holidayForm, name: e.target.value })} />
+        <div className="space-y-6">
+          <div className="grid grid-cols-1 lg:grid-cols-2 gap-6">
+            <div className="p-6 rounded-3xl border border-card shadow-sm card" style={{ backgroundColor: 'var(--card-bg)', color: 'var(--text)' }}>
+              <h3 className="font-black mb-4">إضافة عطلة رسمية (للجميع)</h3>
+              <div className="grid grid-cols-2 gap-3 text-xs">
+                <div className="space-y-1">
+                  <label className="text-[11px] text-muted">اسم العطلة</label>
+                  <input className="bg-slate-50 dark:bg-slate-900 rounded-xl px-3 py-2 w-full" placeholder="اسم العطلة" value={holidayForm.name} onChange={e => setHolidayForm({ ...holidayForm, name: e.target.value })} />
+                </div>
+                <div className="space-y-1">
+                  <label className="text-[11px] text-muted">تاريخ العطلة</label>
+                  <input type="date" className="bg-slate-50 dark:bg-slate-900 rounded-xl px-3 py-2 w-full" value={holidayForm.holiday_date} onChange={e => setHolidayForm({ ...holidayForm, holiday_date: e.target.value })} />
+                </div>
+                <label className="flex items-center gap-2 text-xs">
+                  <input type="checkbox" checked={holidayForm.is_paid} onChange={e => setHolidayForm({ ...holidayForm, is_paid: e.target.checked })} />
+                  عطلة مدفوعة
+                </label>
               </div>
-              <div className="space-y-1">
-                <label className="text-[11px] text-muted">تاريخ العطلة</label>
-                <input type="date" className="bg-slate-50 dark:bg-slate-900 rounded-xl px-3 py-2" value={holidayForm.holiday_date} onChange={e => setHolidayForm({ ...holidayForm, holiday_date: e.target.value })} />
-              </div>
-              <label className="flex items-center gap-2 text-xs">
-                <input type="checkbox" checked={holidayForm.is_paid} onChange={e => setHolidayForm({ ...holidayForm, is_paid: e.target.checked })} />
-                عطلة مدفوعة
-              </label>
+              <button
+                className="mt-4 w-full bg-accent text-white py-3 rounded-2xl text-xs font-black"
+                onClick={() => handleCreate(
+                  `${API_BASE_PATH}/api.php?module=attendance_holidays&action=create`,
+                  { ...holidayForm, is_paid: holidayForm.is_paid ? 1 : 0 },
+                  () => {
+                    Swal.fire('تم', 'تم حفظ العطلة.', 'success');
+                    setHolidayForm({ name: '', holiday_date: '', is_paid: true });
+                    fetchAll();
+                  }
+                )}
+              >
+                حفظ العطلة
+              </button>
             </div>
-            <button
-              className="mt-4 w-full bg-accent text-white py-3 rounded-2xl text-xs font-black"
-              onClick={() => handleCreate(
-                `${API_BASE_PATH}/api.php?module=attendance_holidays&action=create`,
-                { ...holidayForm, is_paid: holidayForm.is_paid ? 1 : 0 },
-                () => {
-                  Swal.fire('تم', 'تم حفظ العطلة.', 'success');
-                  fetchAll();
-                }
-              )}
-            >
-              حفظ العطلة
-            </button>
+
+            <div className="p-6 rounded-3xl border border-card shadow-sm card" style={{ backgroundColor: 'var(--card-bg)', color: 'var(--text)' }}>
+              <h3 className="font-black mb-4">قائمة العطلات الرسمية</h3>
+              <div className="overflow-x-auto">
+                <table className="w-full text-xs text-right">
+                  <thead className="text-muted">
+                    <tr>
+                      <th className="px-3 py-2">العطلة</th>
+                      <th className="px-3 py-2">التاريخ</th>
+                      <th className="px-3 py-2">مدفوعة</th>
+                      <th className="px-3 py-2">حذف</th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    {holidays.map((h: any) => (
+                      <tr key={h.id} className="border-t border-slate-200/50">
+                        <td className="px-3 py-2 font-bold">{h.name}</td>
+                        <td className="px-3 py-2">{h.holiday_date}</td>
+                        <td className="px-3 py-2">{Number(h.is_paid) === 1 ? 'نعم' : 'لا'}</td>
+                        <td className="px-3 py-2">
+                          <button type="button" onClick={() => deleteHoliday(Number(h.id))} className="p-1 rounded-lg bg-rose-50 text-rose-600 hover:bg-rose-100" title="حذف"><Trash2 size={13} /></button>
+                        </td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
+            </div>
           </div>
 
-          <div className="p-6 rounded-3xl border border-card shadow-sm card" style={{ backgroundColor: 'var(--card-bg)', color: 'var(--text)' }}>
-            <h3 className="font-black mb-4">قائمة العطلات</h3>
-            <div className="overflow-x-auto">
-              <table className="w-full text-xs text-right">
-                <thead className="text-muted">
-                  <tr>
-                    <th className="px-3 py-2">العطلة</th>
-                    <th className="px-3 py-2">التاريخ</th>
-                    <th className="px-3 py-2">مدفوعة</th>
-                  </tr>
-                </thead>
-                <tbody>
-                  {holidays.map((h: any) => (
-                    <tr key={h.id} className="border-t border-slate-200/50">
-                      <td className="px-3 py-2 font-bold">{h.name}</td>
-                      <td className="px-3 py-2">{h.holiday_date}</td>
-                      <td className="px-3 py-2">{Number(h.is_paid) === 1 ? 'نعم' : 'لا'}</td>
+          {/* ── إجازات وأذونات الموظفين ── */}
+          <div className="grid grid-cols-1 lg:grid-cols-2 gap-6">
+            <div className="p-6 rounded-3xl border border-card shadow-sm card" style={{ backgroundColor: 'var(--card-bg)', color: 'var(--text)' }}>
+              <h3 className="font-black mb-4">إضافة إجازة أو إذن لموظف</h3>
+              <div className="grid grid-cols-2 gap-3 text-xs">
+                <div className="space-y-1">
+                  <label className="text-[11px] text-muted">الموظف</label>
+                  <CustomSelect
+                    value={leaveForm.employee_id ? String(leaveForm.employee_id) : ''}
+                    onChange={v => setLeaveForm({ ...leaveForm, employee_id: v })}
+                    options={[{ value: '', label: 'اختر الموظف' }, ...employees.map(emp => ({ value: String(emp.id), label: emp.name }))]}
+                    className="w-full"
+                  />
+                </div>
+                <div className="space-y-1">
+                  <label className="text-[11px] text-muted">النوع</label>
+                  <select className="bg-slate-50 dark:bg-slate-900 rounded-xl px-3 py-2 w-full" value={leaveForm.leave_type} onChange={e => setLeaveForm({ ...leaveForm, leave_type: e.target.value })}>
+                    <option value="annual">إجازة سنوية</option>
+                    <option value="sick">إجازة مرضية</option>
+                    <option value="casual">إجازة عارضة</option>
+                    <option value="permission">إذن تأخير / خروج مبكر</option>
+                  </select>
+                </div>
+                <div className="space-y-1">
+                  <label className="text-[11px] text-muted">التاريخ</label>
+                  <input type="date" className="bg-slate-50 dark:bg-slate-900 rounded-xl px-3 py-2 w-full" value={leaveForm.leave_date} onChange={e => setLeaveForm({ ...leaveForm, leave_date: e.target.value })} />
+                </div>
+                {leaveForm.leave_type === 'permission' ? (
+                  <div className="space-y-1">
+                    <label className="text-[11px] text-muted">مدة الإذن (بالدقائق)</label>
+                    <input type="number" min="0" className="bg-slate-50 dark:bg-slate-900 rounded-xl px-3 py-2 w-full" placeholder="120" value={leaveForm.permission_minutes} onChange={e => setLeaveForm({ ...leaveForm, permission_minutes: e.target.value })} />
+                  </div>
+                ) : (
+                  <label className="flex items-center gap-2 text-xs pt-5">
+                    <input type="checkbox" checked={leaveForm.is_paid} onChange={e => setLeaveForm({ ...leaveForm, is_paid: e.target.checked })} />
+                    إجازة مدفوعة (لا تُخصم)
+                  </label>
+                )}
+                <div className="space-y-1 col-span-2">
+                  <label className="text-[11px] text-muted">ملاحظات / السبب</label>
+                  <input className="bg-slate-50 dark:bg-slate-900 rounded-xl px-3 py-2 w-full" placeholder="مثال: إذن ساعتين بموافقة المدير" value={leaveForm.notes} onChange={e => setLeaveForm({ ...leaveForm, notes: e.target.value })} />
+                </div>
+              </div>
+              <button
+                type="button"
+                className="mt-4 w-full bg-emerald-600 hover:bg-emerald-700 text-white py-3 rounded-2xl text-xs font-black"
+                onClick={() => {
+                  if (!leaveForm.employee_id || !leaveForm.leave_date) {
+                    Swal.fire('تنبيه', 'يرجى اختيار الموظف والتاريخ.', 'warning');
+                    return;
+                  }
+                  handleCreate(
+                    `${API_BASE_PATH}/api.php?module=attendance_leaves&action=create`,
+                    {
+                      employee_id: Number(leaveForm.employee_id),
+                      leave_type: leaveForm.leave_type,
+                      leave_date: leaveForm.leave_date,
+                      permission_minutes: leaveForm.leave_type === 'permission' ? Number(leaveForm.permission_minutes || 0) : 0,
+                      is_paid: leaveForm.is_paid ? 1 : 0,
+                      notes: leaveForm.notes
+                    },
+                    () => {
+                      Swal.fire('تم', 'تم حفظ الإجازة / الإذن بنجاح.', 'success');
+                      setLeaveForm({ ...leaveForm, notes: '', permission_minutes: '0' });
+                      fetchAll();
+                    }
+                  );
+                }}
+              >
+                حفظ الإجازة / الإذن
+              </button>
+            </div>
+
+            <div className="p-6 rounded-3xl border border-card shadow-sm card" style={{ backgroundColor: 'var(--card-bg)', color: 'var(--text)' }}>
+              <h3 className="font-black mb-4">سجل الإجازات والأذونات ({leaves.length})</h3>
+              <div className="overflow-x-auto max-h-72 overflow-y-auto">
+                <table className="w-full text-xs text-right">
+                  <thead className="text-muted">
+                    <tr>
+                      <th className="px-2 py-2">الموظف</th>
+                      <th className="px-2 py-2">النوع</th>
+                      <th className="px-2 py-2">التاريخ</th>
+                      <th className="px-2 py-2">التفاصيل</th>
+                      <th className="px-2 py-2">حذف</th>
                     </tr>
-                  ))}
-                </tbody>
-              </table>
+                  </thead>
+                  <tbody>
+                    {leaves.map((lv: any) => (
+                      <tr key={lv.id} className="border-t border-slate-200/50">
+                        <td className="px-2 py-2 font-bold">{lv.employee_name || employees.find(e => Number(e.id) === Number(lv.employee_id))?.name || lv.employee_id}</td>
+                        <td className="px-2 py-2">
+                          {lv.leave_type === 'annual' ? 'سنوية' : lv.leave_type === 'sick' ? 'مرضية' : lv.leave_type === 'casual' ? 'عارضة' : `إذن (${lv.permission_minutes} د)`}
+                        </td>
+                        <td className="px-2 py-2">{lv.leave_date}</td>
+                        <td className="px-2 py-2 text-muted">{lv.notes || (Number(lv.is_paid) === 1 ? 'مدفوعة' : 'بدون أجر')}</td>
+                        <td className="px-2 py-2">
+                          <button type="button" onClick={() => deleteLeave(Number(lv.id))} className="p-1 rounded-lg bg-rose-50 text-rose-600 hover:bg-rose-100"><Trash2 size={13} /></button>
+                        </td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
             </div>
           </div>
         </div>
       )}
 
       {activeTab === 'logs' && (
-        <div className="grid grid-cols-1 lg:grid-cols-2 gap-6">
-          <div className="p-6 rounded-3xl border border-card shadow-sm card" style={{ backgroundColor: 'var(--card-bg)', color: 'var(--text)' }}>
-            <h3 className="font-black mb-4">استيراد سجلات CSV</h3>
-            <CustomSelect
-              value={importDeviceId ? String(importDeviceId) : ''}
-              onChange={v => setImportDeviceId(v)}
-              options={[{ value: '', label: 'اختر الجهاز' }, ...devices.map(d => ({ value: String(d.id), label: d.name }))]}
-              className="w-full"
-            />
-            <input
-              type="file"
-              accept=".csv"
-              className="mt-3 text-xs"
-              onChange={e => {
-                const file = e.target.files?.[0];
-                if (file) handleImportCsv(file);
-              }}
-            />
-            <p className="text-[11px] text-muted mt-2">صيغة CSV: device_user_id,check_time,direction</p>
+        <div className="space-y-6">
+          <div className="grid grid-cols-1 lg:grid-cols-2 gap-6">
+            <div className="p-6 rounded-3xl border border-card shadow-sm card" style={{ backgroundColor: 'var(--card-bg)', color: 'var(--text)' }}>
+              <h3 className="font-black mb-4">إضافة بصمة يدوية (دخول / خروج)</h3>
+              <div className="grid grid-cols-2 gap-3 text-xs">
+                <div className="space-y-1 col-span-2">
+                  <label className="text-[11px] text-muted">الموظف</label>
+                  <CustomSelect
+                    value={manualLogForm.employee_id ? String(manualLogForm.employee_id) : ''}
+                    onChange={v => setManualLogForm({ ...manualLogForm, employee_id: v })}
+                    options={[{ value: '', label: 'اختر الموظف' }, ...employees.map(emp => ({ value: String(emp.id), label: emp.name }))]}
+                    className="w-full"
+                  />
+                </div>
+                <div className="space-y-1">
+                  <label className="text-[11px] text-muted">التاريخ</label>
+                  <input type="date" className="bg-slate-50 dark:bg-slate-900 rounded-xl px-3 py-2 w-full" value={manualLogForm.check_date} onChange={e => setManualLogForm({ ...manualLogForm, check_date: e.target.value })} />
+                </div>
+                <div className="space-y-1">
+                  <label className="text-[11px] text-muted">الوقت</label>
+                  <input type="time" className="bg-slate-50 dark:bg-slate-900 rounded-xl px-3 py-2 w-full" value={manualLogForm.check_time} onChange={e => setManualLogForm({ ...manualLogForm, check_time: e.target.value })} />
+                </div>
+                <div className="space-y-1 col-span-2">
+                  <label className="text-[11px] text-muted">الاتجاه</label>
+                  <select className="bg-slate-50 dark:bg-slate-900 rounded-xl px-3 py-2 w-full" value={manualLogForm.direction} onChange={e => setManualLogForm({ ...manualLogForm, direction: e.target.value })}>
+                    <option value="in">دخول (حضور)</option>
+                    <option value="out">خروج (انصراف)</option>
+                  </select>
+                </div>
+              </div>
+              <button type="button" onClick={handleAddManualLog} className="mt-4 w-full bg-emerald-600 hover:bg-emerald-700 text-white py-2.5 rounded-2xl text-xs font-black flex items-center justify-center gap-2">
+                <Plus size={15} /> إضافة البصمة
+              </button>
+            </div>
+
+            <div className="p-6 rounded-3xl border border-card shadow-sm card" style={{ backgroundColor: 'var(--card-bg)', color: 'var(--text)' }}>
+              <h3 className="font-black mb-4">استيراد سجلات CSV</h3>
+              <CustomSelect
+                value={importDeviceId ? String(importDeviceId) : ''}
+                onChange={v => setImportDeviceId(v)}
+                options={[{ value: '', label: 'اختر الجهاز' }, ...devices.map(d => ({ value: String(d.id), label: d.name }))]}
+                className="w-full"
+              />
+              <input
+                type="file"
+                accept=".csv"
+                className="mt-3 text-xs"
+                onChange={e => {
+                  const file = e.target.files?.[0];
+                  if (file) handleImportCsv(file);
+                }}
+              />
+              <p className="text-[11px] text-muted mt-2">صيغة CSV: device_user_id,check_time,direction</p>
+            </div>
           </div>
 
           <div className="p-6 rounded-3xl border border-card shadow-sm card" style={{ backgroundColor: 'var(--card-bg)', color: 'var(--text)' }}>
-            <h3 className="font-black mb-4">عرض السجلات</h3>
-            <div className="flex gap-2 text-xs">
-              <div className="space-y-1">
-                <label className="text-[11px] text-muted">من</label>
-                <input type="date" className="bg-slate-50 dark:bg-slate-900 rounded-xl px-3 py-2" value={logRange.start_date} onChange={e => setLogRange({ ...logRange, start_date: e.target.value })} />
+            <div className="flex flex-wrap items-end justify-between gap-3 mb-4">
+              <h3 className="font-black">عرض السجلات</h3>
+              <div className="flex flex-wrap items-end gap-2 text-xs">
+                <div className="space-y-1">
+                  <label className="text-[11px] text-muted">الموظف</label>
+                  <select className="bg-slate-50 dark:bg-slate-900 rounded-xl px-3 py-2" value={logEmpFilter} onChange={e => setLogEmpFilter(e.target.value)}>
+                    <option value="">كل الموظفين</option>
+                    {employees.map(emp => <option key={emp.id} value={String(emp.id)}>{emp.name}</option>)}
+                  </select>
+                </div>
+                <div className="space-y-1">
+                  <label className="text-[11px] text-muted">من</label>
+                  <input type="date" className="bg-slate-50 dark:bg-slate-900 rounded-xl px-3 py-2" value={logRange.start_date} onChange={e => setLogRange({ ...logRange, start_date: e.target.value })} />
+                </div>
+                <div className="space-y-1">
+                  <label className="text-[11px] text-muted">إلى</label>
+                  <input type="date" className="bg-slate-50 dark:bg-slate-900 rounded-xl px-3 py-2" value={logRange.end_date} onChange={e => setLogRange({ ...logRange, end_date: e.target.value })} />
+                </div>
+                <button className="px-4 py-2 bg-blue-600 text-white font-black rounded-xl text-xs flex items-center gap-1" onClick={fetchLogs}><RefreshCw size={14}/> عرض</button>
               </div>
-              <div className="space-y-1">
-                <label className="text-[11px] text-muted">إلى</label>
-                <input type="date" className="bg-slate-50 dark:bg-slate-900 rounded-xl px-3 py-2" value={logRange.end_date} onChange={e => setLogRange({ ...logRange, end_date: e.target.value })} />
-              </div>
-              <button className="px-3 py-2 bg-slate-200 rounded-xl text-xs" onClick={fetchLogs}><RefreshCw size={14}/></button>
             </div>
-            <div className="mt-4 max-h-64 overflow-y-auto">
+            <div className="max-h-96 overflow-y-auto">
               <table className="w-full text-xs text-right">
                 <thead className="text-muted">
                   <tr>
-                    <th className="px-2 py-1">الموظف</th>
-                    <th className="px-2 py-1">التاريخ</th>
-                    <th className="px-2 py-1">الاتجاه</th>
+                    <th className="px-2 py-2">الموظف / الكود</th>
+                    <th className="px-2 py-2">التاريخ والوقت</th>
+                    <th className="px-2 py-2">الاتجاه</th>
+                    <th className="px-2 py-2">المصدر</th>
+                    <th className="px-2 py-2">حذف</th>
                   </tr>
                 </thead>
                 <tbody>
-                  {logs.map((l: any) => (
-                    <tr key={l.id} className="border-t border-slate-200/50">
-                      <td className="px-2 py-1">{employees.find(e => Number(e.id) === Number(l.employee_id))?.name || l.device_user_id || '-'}</td>
-                      <td className="px-2 py-1" dir="ltr">{l.check_time}</td>
-                      <td className="px-2 py-1">{l.direction === 'in' ? 'دخول' : l.direction === 'out' ? 'خروج' : 'غير محدد'}</td>
-                    </tr>
-                  ))}
+                  {logs
+                    .filter((l: any) => !logEmpFilter || Number(l.employee_id) === Number(logEmpFilter))
+                    .map((l: any) => (
+                      <tr key={l.id} className="border-t border-slate-200/50">
+                        <td className="px-2 py-1.5 font-bold">{employees.find(e => Number(e.id) === Number(l.employee_id))?.name || `كود #${l.device_user_id || '-'}`}</td>
+                        <td className="px-2 py-1.5" dir="ltr">{l.check_time}</td>
+                        <td className="px-2 py-1.5">
+                          <span className={`px-2 py-0.5 rounded-full text-[10px] font-black ${l.direction === 'in' ? 'bg-emerald-100 text-emerald-700' : l.direction === 'out' ? 'bg-blue-100 text-blue-700' : 'bg-slate-100 text-slate-600'}`}>
+                            {l.direction === 'in' ? 'دخول' : l.direction === 'out' ? 'خروج' : 'غير محدد'}
+                          </span>
+                        </td>
+                        <td className="px-2 py-1.5 text-muted">{l.source || '-'}</td>
+                        <td className="px-2 py-1.5">
+                          <button type="button" onClick={() => handleDeleteLog(Number(l.id))} className="p-1 rounded-lg bg-rose-50 text-rose-600 hover:bg-rose-100"><Trash2 size={12} /></button>
+                        </td>
+                      </tr>
+                    ))}
                 </tbody>
               </table>
             </div>
@@ -2295,8 +2822,21 @@ const AttendanceModule: React.FC<AttendanceModuleProps> = ({ initialTab }) => {
 
       {activeTab === 'summary' && (
         <div className="p-6 rounded-3xl border border-card shadow-sm card" style={{ backgroundColor: 'var(--card-bg)', color: 'var(--text)' }}>
-          <h3 className="font-black mb-4 flex items-center gap-2"><CalendarDays size={18}/> ملخص الحضور</h3>
-          <div className="flex flex-wrap gap-2 text-xs">
+          <div className="flex flex-wrap items-center justify-between gap-3 mb-4">
+            <h3 className="font-black flex items-center gap-2"><CalendarDays size={18}/> ملخص الحضور</h3>
+            <div className="flex flex-wrap gap-2 print:hidden">
+              <button type="button" onClick={exportSummaryExcel} className="px-3 py-1.5 bg-blue-600 text-white rounded-xl text-xs font-black flex items-center gap-1"><FileSpreadsheet size={14} /> تصدير Excel</button>
+              <button type="button" onClick={() => window.print()} className="px-3 py-1.5 bg-slate-800 text-white rounded-xl text-xs font-black flex items-center gap-1"><Printer size={14} /> طباعة</button>
+            </div>
+          </div>
+          <div className="flex flex-wrap items-end gap-2 text-xs print:hidden">
+            <div className="space-y-1">
+              <label className="text-[11px] text-muted">الموظف</label>
+              <select className="bg-slate-50 dark:bg-slate-900 rounded-xl px-3 py-2" value={summaryEmpFilter} onChange={e => setSummaryEmpFilter(e.target.value)}>
+                <option value="">كل الموظفين</option>
+                {employees.map(emp => <option key={emp.id} value={String(emp.id)}>{emp.name}</option>)}
+              </select>
+            </div>
             <div className="space-y-1">
               <label className="text-[11px] text-muted">من</label>
               <input type="date" className="bg-slate-50 dark:bg-slate-900 rounded-xl px-3 py-2" value={summaryRange.start_date} onChange={e => setSummaryRange({ ...summaryRange, start_date: e.target.value })} />
@@ -2305,36 +2845,40 @@ const AttendanceModule: React.FC<AttendanceModuleProps> = ({ initialTab }) => {
               <label className="text-[11px] text-muted">إلى</label>
               <input type="date" className="bg-slate-50 dark:bg-slate-900 rounded-xl px-3 py-2" value={summaryRange.end_date} onChange={e => setSummaryRange({ ...summaryRange, end_date: e.target.value })} />
             </div>
-            <button className="px-3 py-2 bg-emerald-600 text-white rounded-xl text-xs font-black" onClick={generateSummary}><Plus size={14}/> توليد الملخص</button>
-            <button className="px-3 py-2 bg-slate-200 rounded-xl text-xs" onClick={fetchSummary}><Upload size={14}/> عرض</button>
+            <button className="px-3 py-2 bg-emerald-600 text-white rounded-xl text-xs font-black flex items-center gap-1" onClick={generateSummary}><Plus size={14}/> توليد الملخص</button>
+            <button className="px-3 py-2 bg-slate-200 dark:bg-slate-700 rounded-xl text-xs font-bold flex items-center gap-1" onClick={fetchSummary}><Upload size={14}/> عرض</button>
           </div>
           <div className="mt-4 overflow-x-auto">
             <table className="w-full text-xs text-right">
               <thead className="text-muted">
                 <tr>
-                  <th className="px-2 py-1">الموظف</th>
-                  <th className="px-2 py-1">التاريخ</th>
-                  <th className="px-2 py-1">الدخول</th>
-                  <th className="px-2 py-1">الخروج</th>
-                  <th className="px-2 py-1">تأخير</th>
-                  <th className="px-2 py-1">انصراف مبكر</th>
-                  <th className="px-2 py-1">حالة</th>
+                  <th className="px-2 py-2">الموظف</th>
+                  <th className="px-2 py-2">التاريخ</th>
+                  <th className="px-2 py-2">الدخول</th>
+                  <th className="px-2 py-2">الخروج</th>
+                  <th className="px-2 py-2">تأخير (د)</th>
+                  <th className="px-2 py-2">انصراف مبكر (د)</th>
+                  <th className="px-2 py-2">إضافي (د)</th>
+                  <th className="px-2 py-2">الحالة</th>
                 </tr>
               </thead>
               <tbody>
-                {summaries.map((s: any) => (
-                  <tr key={s.id} className="border-t border-slate-200/50">
-                    <td className="px-2 py-1 font-bold">{s.employee_name}</td>
-                    <td className="px-2 py-1">{s.work_date}</td>
-                    <td className="px-2 py-1" dir="ltr">{s.first_in || '-'}</td>
-                    <td className="px-2 py-1" dir="ltr">{s.last_out || '-'}</td>
-                    <td className="px-2 py-1">{s.late_minutes}</td>
-                    <td className="px-2 py-1">{s.early_leave_minutes}</td>
-                    <td className="px-2 py-1">
-                      {s.status === 'present' ? 'حاضر' : s.status === 'late' ? 'متأخر' : s.status === 'absent' ? 'غائب' : s.status === 'holiday' ? 'إجازة' : s.status}
-                    </td>
-                  </tr>
-                ))}
+                {summaries
+                  .filter((s: any) => !summaryEmpFilter || Number(s.employee_id) === Number(summaryEmpFilter))
+                  .map((s: any) => (
+                    <tr key={s.id} className="border-t border-slate-200/50">
+                      <td className="px-2 py-1.5 font-bold">{s.employee_name}</td>
+                      <td className="px-2 py-1.5">{s.work_date}</td>
+                      <td className="px-2 py-1.5" dir="ltr">{s.first_in || '-'}</td>
+                      <td className="px-2 py-1.5" dir="ltr">{s.last_out || '-'}</td>
+                      <td className="px-2 py-1.5">{s.late_minutes}</td>
+                      <td className="px-2 py-1.5">{s.early_leave_minutes}</td>
+                      <td className="px-2 py-1.5 text-blue-600 font-bold">{s.overtime_minutes || 0}</td>
+                      <td className="px-2 py-1.5">
+                        {s.status === 'present' ? 'حاضر' : s.status === 'late' ? 'متأخر' : s.status === 'absent' ? 'غائب' : s.status === 'leave' ? 'إجازة معتمدة' : s.status === 'holiday' ? 'إجازة' : s.status}
+                      </td>
+                    </tr>
+                  ))}
               </tbody>
             </table>
           </div>
@@ -2439,6 +2983,34 @@ const AttendanceModule: React.FC<AttendanceModuleProps> = ({ initialTab }) => {
             </div>
           </div>
 
+          {/* ── تنبيه الأكواد غير المربوطة بموظفين ── */}
+          {unmappedDeviceUsers.length > 0 && (
+            <div className="p-4 rounded-2xl border-2 border-amber-300 dark:border-amber-700 bg-amber-50 dark:bg-amber-950/30 flex flex-wrap items-center justify-between gap-3 print:hidden">
+              <div className="flex items-start gap-2.5 text-xs">
+                <AlertCircle size={18} className="text-amber-600 shrink-0 mt-0.5" />
+                <div>
+                  <div className="font-black text-amber-900 dark:text-amber-200">
+                    تنبيه: توجد أكواد بصمة لها حركات في هذه الفترة لكنها غير مربوطة بموظفين!
+                  </div>
+                  <div className="text-amber-800 dark:text-amber-300 mt-1 flex flex-wrap gap-1.5">
+                    {unmappedDeviceUsers.map((u: any, i: number) => (
+                      <span key={i} className="px-2 py-0.5 rounded-lg bg-amber-200/70 dark:bg-amber-900/60 font-bold">
+                        كود #{u.device_user_id} ({u.logs_count} حركة)
+                      </span>
+                    ))}
+                  </div>
+                </div>
+              </div>
+              <button
+                type="button"
+                onClick={() => setActiveTab('hikvision')}
+                className="px-3.5 py-2 rounded-xl bg-amber-600 hover:bg-amber-700 text-white text-xs font-black"
+              >
+                ربط الأكواد الآن
+              </button>
+            </div>
+          )}
+
           {/* ── Detailed Salaries Table ── */}
           <div className="rounded-3xl border border-card shadow-sm card overflow-hidden" style={{ backgroundColor: 'var(--card-bg)', color: 'var(--text)' }}>
             <div className="px-6 py-4 border-b border-slate-200/60 dark:border-slate-700/60 flex items-center justify-between">
@@ -2457,12 +3029,13 @@ const AttendanceModule: React.FC<AttendanceModuleProps> = ({ initialTab }) => {
                     <th className="px-3 py-3 border-b border-slate-200 dark:border-slate-700">المبلغ المخصوم والسبب</th>
                     <th className="px-3 py-3 border-b border-slate-200 dark:border-slate-700">الزيادة والسبب</th>
                     <th className="px-3 py-3 border-b border-slate-200 dark:border-slate-700 text-center">إجمالي الراتب المستحق</th>
+                    <th className="px-3 py-3 border-b border-slate-200 dark:border-slate-700 text-center print:hidden">إجراءات</th>
                   </tr>
                 </thead>
                 <tbody className="divide-y divide-slate-200/70 dark:divide-slate-700/70">
                   {salaryLoading ? (
                     <tr>
-                      <td colSpan={8} className="py-12 text-center text-muted font-bold">
+                      <td colSpan={9} className="py-12 text-center text-muted font-bold">
                         <div className="flex items-center justify-center gap-2">
                           <RefreshCw size={16} className="animate-spin text-emerald-600" />
                           <span>جاري حساب رواتب الموظفين...</span>
@@ -2471,7 +3044,7 @@ const AttendanceModule: React.FC<AttendanceModuleProps> = ({ initialTab }) => {
                     </tr>
                   ) : salaryRows.length === 0 ? (
                     <tr>
-                      <td colSpan={8} className="py-12 text-center text-muted font-bold">
+                      <td colSpan={9} className="py-12 text-center text-muted font-bold">
                         لا يوجد موظفون مربوطون بجهاز البصمة حالياً. اربط الموظفين من تبويب "الأجهزة" أولاً.
                       </td>
                     </tr>
@@ -2485,8 +3058,13 @@ const AttendanceModule: React.FC<AttendanceModuleProps> = ({ initialTab }) => {
                           <div className="text-[10px] text-blue-600 dark:text-blue-400 font-bold mt-0.5">بصمة: {r.device_codes}</div>
                         </td>
                         <td className="px-3 py-3 font-bold">{r.shift_name}</td>
-                        <td className="px-3 py-3 text-center font-black">
-                          {Number(r.base_salary || 0).toLocaleString('en-US', { maximumFractionDigits: 2 })} ج.م
+                        <td className="px-3 py-3 text-center">
+                          <div className="font-black">
+                            {Number(r.base_salary || 0).toLocaleString('en-US', { maximumFractionDigits: 2 })} ج.م
+                          </div>
+                          <div className="text-[10px] text-muted mt-0.5">
+                            اليوم: {Number(r.daily_wage || 0).toLocaleString('en-US', { maximumFractionDigits: 2 })} • الساعة: {Number(r.hourly_wage || 0).toLocaleString('en-US', { maximumFractionDigits: 2 })}
+                          </div>
                         </td>
                         <td className="px-3 py-3 text-[11px] space-y-0.5 whitespace-nowrap">
                           <div className="text-emerald-700 dark:text-emerald-400 font-bold">حضور: {r.present_days} يوم</div>
@@ -2538,6 +3116,30 @@ const AttendanceModule: React.FC<AttendanceModuleProps> = ({ initialTab }) => {
                             {Number(r.net_salary || 0).toLocaleString('en-US', { maximumFractionDigits: 2 })} ج.م
                           </div>
                         </td>
+                        <td className="px-3 py-3 text-center print:hidden">
+                          <div className="flex flex-col gap-1.5 items-center">
+                            <button
+                              type="button"
+                              onClick={() => handleQuickEmpTransaction(r)}
+                              className="px-2.5 py-1 rounded-lg bg-blue-50 hover:bg-blue-100 text-blue-700 font-bold text-[11px] whitespace-nowrap"
+                            >
+                              + سلفة / مكافأة / خصم
+                            </button>
+                            {r.salary_status === 'paid' ? (
+                              <span className="px-2.5 py-1 rounded-lg bg-emerald-100 text-emerald-800 font-black text-[11px] inline-flex items-center gap-1">
+                                <CheckCircle size={12} /> تم الصرف
+                              </span>
+                            ) : (
+                              <button
+                                type="button"
+                                onClick={() => handlePayEmployeeSalary(r)}
+                                className="px-2.5 py-1 rounded-lg bg-emerald-600 hover:bg-emerald-700 text-white font-black text-[11px] whitespace-nowrap"
+                              >
+                                صرف الراتب
+                              </button>
+                            )}
+                          </div>
+                        </td>
                       </tr>
                     ))
                   )}
@@ -2553,6 +3155,7 @@ const AttendanceModule: React.FC<AttendanceModuleProps> = ({ initialTab }) => {
                       <td className="px-3 py-3 text-center text-sm bg-emerald-600 text-white">
                         {Number(salaryTotals.net_salary || 0).toLocaleString('en-US', { maximumFractionDigits: 2 })} ج.م
                       </td>
+                      <td className="px-3 py-3 print:hidden"></td>
                     </tr>
                   </tfoot>
                 )}
