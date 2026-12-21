@@ -1633,11 +1633,287 @@ ${productsSummaryHtml}
     let dateStr = row.journal_date || row.opened_at || row.created_at || new Date().toISOString();
     const dateOnly = String(dateStr).slice(0, 10);
     const journalId = row.id;
+    const isClosedRow = Number(row.is_closed ?? row.closed ?? 0) === 1;
 
     const currencySymbol = 'ج.م';
 
+    const renderAndPrintHtml = (html: string) => {
+      const iframe = document.createElement('iframe');
+      iframe.style.display = 'none';
+      document.body.appendChild(iframe);
+
+      iframe.contentDocument?.open();
+      iframe.contentDocument?.write(html);
+      iframe.contentDocument?.close();
+
+      iframe.onload = () => {
+        setTimeout(() => {
+          iframe.contentWindow?.focus();
+          iframe.contentWindow?.print();
+          setTimeout(() => { document.body.removeChild(iframe); }, 1000);
+        }, 500);
+      };
+    };
+
     try {
-      // 1. جلب الأوردرات المرتبطة بهذه اليومية
+      // ── 0. إذا كانت هناك لقطة إغلاق محفوظة (close_snapshot_json)، نطبع منها مباشرة دون أي قراءة حية تتأثر باليوميات الجديدة ──
+      let snap: any = null;
+      if (row.close_snapshot_json) {
+        try {
+          snap = typeof row.close_snapshot_json === 'string'
+            ? JSON.parse(row.close_snapshot_json)
+            : row.close_snapshot_json;
+        } catch (_) {
+          snap = null;
+        }
+      }
+
+      if (snap && typeof snap === 'object' && snap.version) {
+        const sRepName = snap.rep_name || repName;
+        const sDate = snap.closed_date || (row.closed_at ? String(row.closed_at).slice(0, 10) : dateOnly);
+        const sTime = snap.closed_time || (row.closed_at ? new Date(row.closed_at).toLocaleTimeString('ar-EG', { hour: '2-digit', minute: '2-digit' }) : '');
+        const sDailyCode = snap.daily_code || row.daily_code || ('DLY-' + String(row.id).padStart(5, '0'));
+        const sEmployee = snap.employee || row.employee || row.closed_by_name || '';
+        const sTreasury = snap.treasury_label || 'الخزينة الرئيسية';
+        const sAmount = Number(snap.payment_amount ?? row.payment_amount ?? 0);
+        const sRepBalBefore = Number(snap.rep_balance_before_close ?? 0);
+        const sCurrentDebt = Number(snap.current_debt ?? (sRepBalBefore < 0 ? Math.abs(sRepBalBefore) : 0));
+        const sInterimAmt = Number(snap.interim_payment_amount ?? 0);
+        const sInterimList: any[] = Array.isArray(snap.interim_payments) ? snap.interim_payments : [];
+        const sDelivOrders: any[] = Array.isArray(snap.delivered_orders) ? snap.delivered_orders : [];
+        const sRetOrders: any[] = Array.isArray(snap.returned_orders) ? snap.returned_orders : [];
+        const sDefOrders: any[] = Array.isArray(snap.deferred_orders) ? snap.deferred_orders : [];
+        const sActiveOrders: any[] = Array.isArray(snap.active_orders) ? snap.active_orders : [];
+
+        const sSum = snap.summary || {};
+        const sDeliv = sSum.delivered || {};
+        const sRet = sSum.returned || {};
+        const sDef = sSum.deferred || {};
+        const sAct = sSum.active || {};
+
+        const sReturnedVal = Number(sRet.amount ?? sRetOrders.reduce((s, o) => s + Number(o.value || 0), 0));
+        const sTotalBeforeReturns = Number(snap.total_required_before_returns ?? (sCurrentDebt + sReturnedVal + sInterimAmt));
+        const sNetAfterReturns = Number(snap.net_after_returns ?? Math.max(0, sTotalBeforeReturns - sReturnedVal));
+        const sEstimatedRemaining = Number(snap.estimated_remaining ?? row.balance_after_payment ?? row.closing_amount ?? 0);
+        const sRepTxType = snap.rep_tx_type || 'none';
+        const sRepTxAmount = Number(snap.rep_tx_amount || 0);
+
+        const sDelivHTML = sDelivOrders.map((o: any) => {
+          const badgeText = o.is_exchange
+            ? '<span style="font-size:10px;color:#7e22ce;font-weight:bold;">(استبدال)</span>'
+            : o.is_partial
+              ? '<span style="font-size:10px;color:#d97706;">(جزئي)</span>'
+              : '';
+          return `<tr>
+            <td style="padding:4px;border:1px solid #ccc;text-align:right;">#${o.order_number || o.id} ${badgeText}</td>
+            <td style="padding:4px;border:1px solid #ccc;text-align:right;">${o.customer_name || ''}</td>
+            <td style="padding:4px;border:1px solid #ccc;text-align:center;">${Number(o.pieces || 0)}</td>
+            <td style="padding:4px;border:1px solid #ccc;text-align:center;">${money(Number(o.value || 0))}</td>
+          </tr>`;
+        }).join('');
+
+        const sRetHTML = sRetOrders.map((o: any) => {
+          const badgeText = o.is_exchange
+            ? '<span style="font-size:10px;color:#7e22ce;font-weight:bold;">(استبدال)</span>'
+            : o.is_partial
+              ? '<span style="font-size:10px;color:#d97706;">(جزئي)</span>'
+              : '';
+          return `<tr>
+            <td style="padding:4px;border:1px solid #ccc;text-align:right;">#${o.order_number || o.id} ${badgeText}</td>
+            <td style="padding:4px;border:1px solid #ccc;text-align:right;">${o.customer_name || ''}</td>
+            <td style="padding:4px;border:1px solid #ccc;text-align:center;">${Number(o.pieces || 0)}</td>
+            <td style="padding:4px;border:1px solid #ccc;text-align:center;">${money(Number(o.value || 0))}</td>
+          </tr>`;
+        }).join('');
+
+        const sDefHTML = sDefOrders.map((o: any) => `<tr>
+          <td style="padding:4px;border:1px solid #ccc;text-align:right;">#${o.order_number || o.id}</td>
+          <td style="padding:4px;border:1px solid #ccc;text-align:right;">${o.customer_name || ''}</td>
+          <td style="padding:4px;border:1px solid #ccc;text-align:center;">${Number(o.pieces || 0)}</td>
+          <td style="padding:4px;border:1px solid #ccc;text-align:center;">${money(Number(o.value || 0))}</td>
+        </tr>`).join('');
+
+        const sActHTML = sActiveOrders.map((o: any) => {
+          const st = String(o.status || '').toLowerCase();
+          const stBadge = st === 'returned_with_rep'
+            ? '<span style="font-size:10px;color:#ea580c;">(مرتجع مع المندوب)</span>'
+            : st === 'partial_return'
+              ? '<span style="font-size:10px;color:#dc2626;">(مرتجع جزئي)</span>'
+              : '';
+          return `<tr>
+            <td style="padding:4px;border:1px solid #ccc;text-align:right;">#${o.order_number || o.id} ${stBadge}</td>
+            <td style="padding:4px;border:1px solid #ccc;text-align:right;">${o.customer_name || ''}</td>
+            <td style="padding:4px;border:1px solid #ccc;text-align:center;">${Number(o.pieces || 0)}</td>
+            <td style="padding:4px;border:1px solid #ccc;text-align:center;">${money(Number(o.value || 0))}</td>
+          </tr>`;
+        }).join('');
+
+        const sInterimHTML = sInterimList.map((p: any, idx: number) => {
+          const trName = p.treasury_name || treasuries.find((t: any) => String(t.id) === String(p.treasury_id))?.name || 'خزينة';
+          const dateDisplay = (p.date && p.time) ? `${p.date} ${p.time}` : (p.created_at || p.datetime || p.date || p.time || '—');
+          return `<tr>
+            <td style="padding:4px;border:1px solid #ccc;text-align:center;">${idx + 1}</td>
+            <td style="padding:4px;border:1px solid #ccc;text-align:center;white-space:nowrap;" dir="ltr">${dateDisplay}</td>
+            <td style="padding:4px;border:1px solid #ccc;text-align:right;">${trName}</td>
+            <td style="padding:4px;border:1px solid #ccc;text-align:center;font-weight:bold;color:#059669;">${money(Number(p.amount || 0))} ${currencySymbol}</td>
+            <td style="padding:4px;border:1px solid #ccc;text-align:right;">${p.notes || '—'}</td>
+            <td style="padding:4px;border:1px solid #ccc;text-align:right;">${p.employee || '—'}</td>
+          </tr>`;
+        }).join('');
+
+        const snapHtml = `
+        <html dir="rtl" lang="ar">
+        <head>
+          <title>تقرير إغلاق يومية مندوب - ${sRepName}</title>
+          <style>
+            body { font-family: Tahoma, Arial, sans-serif; font-size: 12px; margin: 16px; line-height: 1.5; direction: rtl; color: #111; }
+            .header { text-align: center; margin-bottom: 14px; border-bottom: 2px solid #000; padding-bottom: 8px; }
+            h2 { margin: 0 0 4px; font-size: 16px; }
+            h4 { margin: 12px 0 4px; font-size: 12px; }
+            table { width: 100%; border-collapse: collapse; margin-bottom: 12px; font-size: 11px; }
+            th { background: #eee; padding: 4px 6px; border: 1px solid #ccc; text-align: right; font-weight: bold; }
+            td { padding: 4px 6px; border: 1px solid #ccc; }
+            .summary-top { border: 1px solid #bbb; border-radius: 6px; padding: 8px 12px; background: #fafafa; margin-bottom: 10px; font-size: 12px; }
+            .summary-top .title { font-weight: bold; font-size: 13px; margin-bottom: 6px; border-bottom: 1px solid #ddd; padding-bottom: 4px; }
+            .grid3 { display: grid; grid-template-columns: 1fr 1fr 1fr; gap: 8px; margin-bottom: 10px; }
+            .box { border: 1px solid #bbb; border-radius: 6px; padding: 8px 10px; background: #fff; }
+            .box .box-title { font-weight: bold; font-size: 11px; border-bottom: 1px solid #ddd; padding-bottom: 4px; margin-bottom: 5px; color: #333; }
+            .box .row { display: flex; justify-content: space-between; font-size: 11px; padding: 1px 0; }
+            .box .row .val { font-weight: bold; direction: ltr; }
+            @media print { body { margin: 8px; font-size: 11px; } .no-print { display: none; } }
+          </style>
+        </head>
+        <body>
+          <div class="header">
+            <h2>تقرير إغلاق يومية المندوب: ${sRepName}</h2>
+            <div style="font-size:11px;">تاريخ الإغلاق: <span dir="ltr">${sDate}${sTime ? ' ' + sTime : ''}</span> | رقم اليومية: ${sDailyCode}</div>
+            ${sEmployee ? `<div style="font-size:11px;margin-top:2px;">الموظف المسؤول: <b>${sEmployee}</b></div>` : ''}
+          </div>
+
+          <div class="summary-top" style="background: #ffffff; border: 2px solid #059669; padding: 12px 14px; margin-bottom: 12px;">
+            <div class="title" style="color: #065f46; border-bottom: 1.5px solid #a7f3d0; font-size: 13px; margin-bottom: 8px; padding-bottom: 4px;">
+              💰 بيان تصفية الحساب المالي لليومية (خطوة بخطوة)
+            </div>
+            <table style="width: 100%; border: none; margin-bottom: 0; font-size: 12px;">
+              <tr style="background: #f8fafc; font-weight: bold; border-bottom: 1px solid #cbd5e1;">
+                <td style="padding: 6px; border: none; text-align: right;">1. إجمالي المبلغ المطلوب قبل خصم المرتجعات:</td>
+                <td style="padding: 6px; border: none; text-align: left; direction: ltr; font-size: 13px;"><b>${money(sTotalBeforeReturns)} ${currencySymbol}</b></td>
+              </tr>
+              <tr style="color: #dc2626; border-bottom: 1px dashed #e2e8f0;">
+                <td style="padding: 6px; border: none; text-align: right;">(-) يُخصم: إجمالي قيمة المرتجع (${sRetOrders.length} طلب مرتجع كلي وجزئي):</td>
+                <td style="padding: 6px; border: none; text-align: left; direction: ltr; font-weight: bold;">- ${money(sReturnedVal)} ${currencySymbol}</td>
+              </tr>
+              <tr style="background: #fffbeb; font-weight: bold; border-bottom: 1px solid #fef3c7;">
+                <td style="padding: 5px 6px; border: none; text-align: right; color: #92400e;">= الصافي المطلوب بعد استبعاد المرتجع:</td>
+                <td style="padding: 5px 6px; border: none; text-align: left; direction: ltr; color: #92400e;">${money(sNetAfterReturns)} ${currencySymbol}</td>
+              </tr>
+              <tr style="color: #059669; border-bottom: 1px dashed #e2e8f0;">
+                <td style="padding: 6px; border: none; text-align: right;">(-) يُخصم: إجمالي الدفعات المسددة تحت الحساب أثناء اليومية (${sInterimList.length} دفعة):</td>
+                <td style="padding: 6px; border: none; text-align: left; direction: ltr; font-weight: bold;">- ${money(sInterimAmt)} ${currencySymbol}</td>
+              </tr>
+              <tr style="background: #f0fdf4; font-weight: bold; border-bottom: 1px solid #bbf7d0;">
+                <td style="padding: 6px; border: none; text-align: right; color: #166534;">= المبلغ المطلوب تسويته للتقفيل النهائي:</td>
+                <td style="padding: 6px; border: none; text-align: left; direction: ltr; color: #166534; font-size: 13px;">${money(sCurrentDebt)} ${currencySymbol} ${sRepBalBefore !== 0 ? `(${balanceLabel(sRepBalBefore)})` : ''}</td>
+              </tr>
+              <tr style="color: #2563eb; border-bottom: 2px solid #059669;">
+                <td style="padding: 6px; border: none; text-align: right;">(-) يُخصم: المبلغ المدفوع للتقفيل النهائي الآن (${sTreasury}):</td>
+                <td style="padding: 6px; border: none; text-align: left; direction: ltr; font-weight: bold;">- ${money(sAmount)} ${currencySymbol}</td>
+              </tr>
+              <tr style="background: #fdf2f8; font-weight: bold;">
+                <td style="padding: 8px 6px; border: none; text-align: right; font-size: 13px; color: #9d174d;">(=) الرصيد المتبقي على / للمندوب بعد الإغلاق:</td>
+                <td style="padding: 8px 6px; border: none; text-align: left; direction: ltr; font-size: 15px; color: #be185d;">
+                  <b>${money(Math.abs(sEstimatedRemaining))} ${currencySymbol}</b> <span style="font-size: 11px;">(${Math.abs(sEstimatedRemaining) === 0 ? 'خالص' : balanceLabel(sEstimatedRemaining)})</span>
+                </td>
+              </tr>
+            </table>
+            ${(sInterimAmt > 0 || sAmount > 0) ? `
+            <div style="margin-top: 8px; padding-top: 6px; border-top: 1px solid #d1fae5; font-size: 11px; display: flex; justify-content: space-between; color: #047857;">
+              <span>💡 <b>إجمالي المبالغ المحصلة فعلياً لليومية (تحت الحساب + التقفيل):</b></span>
+              <b dir="ltr">${money(sInterimAmt + sAmount)} ${currencySymbol}</b>
+            </div>` : ''}
+            ${sRepTxType !== 'none' && sRepTxAmount > 0 ? `
+            <div style="margin-top: 4px; font-size: 11px; display: flex; justify-content: space-between; color: #64748b;">
+              <span>${sRepTxType === 'bonus' ? 'حافز إضافي' : 'غرامة'}:</span>
+              <b dir="ltr">${money(sRepTxAmount)} ${currencySymbol}</b>
+            </div>` : ''}
+          </div>
+
+          ${sInterimList.length > 0 ? `
+          <h4>💵 تفاصيل الدفعات المسددة تحت الحساب أثناء اليومية (${sInterimList.length} دفعة — إجمالي: ${money(sInterimAmt)} ${currencySymbol})</h4>
+          <table>
+            <tr>
+              <th style="width:5%;text-align:center;">#</th>
+              <th style="width:20%;text-align:center;">التاريخ والوقت</th>
+              <th style="width:20%;text-align:right;">الخزينة</th>
+              <th style="width:15%;text-align:center;">المبلغ</th>
+              <th style="width:25%;text-align:right;">ملاحظات</th>
+              <th style="width:15%;text-align:right;">الموظف</th>
+            </tr>
+            ${sInterimHTML}
+          </table>` : ''}
+
+          <div class="grid3">
+            <div class="box">
+              <div class="box-title">✅ التسليم الكامل</div>
+              <div class="row"><span>عدد الطلبات</span><span class="val">${Number(sDeliv.full_count || 0)} طلب</span></div>
+              <div class="row"><span>إجمالى القطع</span><span class="val">${Number(sDeliv.full_pieces || 0)}</span></div>
+              <div class="row"><span>إجمالى المبلغ</span><span class="val">${money(Number(sDeliv.full_amount || 0))} ${currencySymbol}</span></div>
+            </div>
+            <div class="box">
+              <div class="box-title">🔀 التسليم الجزئي</div>
+              <div class="row"><span>عدد الطلبات</span><span class="val">${Number(sDeliv.partial_count || 0)} طلب</span></div>
+              <div class="row"><span>إجمالى القطع</span><span class="val">${Number(sDeliv.partial_pieces || 0)}</span></div>
+              <div class="row"><span>إجمالى المبلغ</span><span class="val">${money(Number(sDeliv.partial_amount || 0))} ${currencySymbol}</span></div>
+            </div>
+            <div class="box">
+              <div class="box-title">🔄 الارجاع الكلي</div>
+              <div class="row"><span>عدد الطلبات</span><span class="val">${Number(sRet.full_count || 0)} طلب</span></div>
+              <div class="row"><span>إجمالى القطع</span><span class="val">${Number(sRet.full_pieces || 0)}</span></div>
+              <div class="row"><span>إجمالى المبلغ</span><span class="val">${money(Number(sRet.full_amount || 0))} ${currencySymbol}</span></div>
+            </div>
+            <div class="box">
+              <div class="box-title">↩️ الارجاع الجزئي</div>
+              <div class="row"><span>عدد الطلبات</span><span class="val">${Number(sRet.partial_count || 0)} طلب</span></div>
+              <div class="row"><span>إجمالى القطع</span><span class="val">${Number(sRet.partial_pieces || 0)}</span></div>
+              <div class="row"><span>إجمالى المبلغ</span><span class="val">${money(Number(sRet.partial_amount || 0))} ${currencySymbol}</span></div>
+            </div>
+            <div class="box">
+              <div class="box-title">⬇️ النزول (المؤجل)</div>
+              <div class="row"><span>عدد الطلبات</span><span class="val">${Number(sDef.count || 0)} طلب</span></div>
+              <div class="row"><span>إجمالى القطع</span><span class="val">${Number(sDef.pieces || 0)}</span></div>
+              <div class="row"><span>إجمالى المبلغ</span><span class="val">${money(Number(sDef.amount || 0))} ${currencySymbol}</span></div>
+            </div>
+            <div class="box" style="border-color:#3b82f6;background:#eff6ff;">
+              <div class="box-title" style="color:#1d4ed8;">📦 متبقي في العهدة الحالية</div>
+              <div class="row"><span>عدد الطلبات</span><span class="val">${Number(sAct.count || 0)} طلب</span></div>
+              <div class="row"><span>إجمالى القطع</span><span class="val">${Number(sAct.pieces || 0)}</span></div>
+              <div class="row"><span>إجمالى المبلغ</span><span class="val">${money(Number(sAct.amount || 0))} ${currencySymbol}</span></div>
+            </div>
+          </div>
+
+          ${sDelivOrders.length > 0 ? `
+          <h4>تفاصيل طلبات التسليم (${sDelivOrders.length} طلب) — القطع: ${Number(sDeliv.pieces || 0)} — إجمالي: ${money(Number(sDeliv.amount || 0))} ${currencySymbol}</h4>
+          <table><tr><th>رقم الأوردر</th><th>العميل</th><th style="text-align:center;">القطع</th><th style="text-align:center;">القيمة</th></tr>${sDelivHTML}</table>` : ''}
+
+          ${sRetOrders.length > 0 ? `
+          <h4>تفاصيل طلبات المرتجع (${sRetOrders.length} طلب) — القطع: ${Number(sRet.pieces || 0)} — إجمالي: ${money(sReturnedVal)} ${currencySymbol}</h4>
+          <table><tr><th>رقم الأوردر</th><th>العميل</th><th style="text-align:center;">القطع</th><th style="text-align:center;">القيمة</th></tr>${sRetHTML}</table>` : ''}
+
+          ${sDefOrders.length > 0 ? `
+          <h4>تفاصيل طلبات النزول (المؤجل) (${sDefOrders.length} طلب) — القطع: ${Number(sDef.pieces || 0)} — إجمالي: ${money(Number(sDef.amount || 0))} ${currencySymbol}</h4>
+          <table><tr><th>رقم الأوردر</th><th>العميل</th><th style="text-align:center;">القطع</th><th style="text-align:center;">القيمة</th></tr>${sDefHTML}</table>` : ''}
+
+          ${sActiveOrders.length > 0 ? `
+          <h4>تفاصيل طلبات العهدة الحالية المتبقية مع المندوب (${sActiveOrders.length} طلب) — القطع: ${Number(sAct.pieces || 0)} — إجمالي: ${money(Number(sAct.amount || 0))} ${currencySymbol}</h4>
+          <table><tr><th>رقم الأوردر</th><th>العميل</th><th style="text-align:center;">القطع</th><th style="text-align:center;">القيمة</th></tr>${sActHTML}</table>` : ''}
+        </body>
+        </html>`;
+
+        renderAndPrintHtml(snapHtml);
+        return;
+      }
+
+      // 1. جلب الأوردرات المرتبطة بهذه اليومية (لليوميات القديمة التي أُغلقت قبل حفظ اللقطة)
       const ordersRes = await fetch(`${API_BASE_PATH}/api.php?module=sales&action=getJournalOrders&rep_id=${encodeURIComponent(repTargetId)}&journal_ids=${journalId}`).then(r => r.json()).catch(() => null);
 
       let rawDelivered: any[] = [];
@@ -1663,14 +1939,16 @@ ${productsSummaryHtml}
         }
       }
 
-      // جلب العهدة النشطة المتبقية مع المندوب
+      // جلب العهدة النشطة المتبقية مع المندوب (لليومية المفتوحة فقط؛ اليومية المغلقة لا تسحب عهدة اليوميات الجديدة!)
       let rawActive: any[] = [];
-      try {
-        const custodyRes = await fetch(`${API_BASE_PATH}/api.php?module=sales&action=getSalesActiveWithRep&rep_id=${encodeURIComponent(repTargetId)}`).then(r => r.json()).catch(() => null);
-        if (custodyRes && custodyRes.success && Array.isArray(custodyRes.data)) {
-          rawActive = custodyRes.data;
-        }
-      } catch (e) {}
+      if (!isClosedRow) {
+        try {
+          const custodyRes = await fetch(`${API_BASE_PATH}/api.php?module=sales&action=getSalesActiveWithRep&rep_id=${encodeURIComponent(repTargetId)}`).then(r => r.json()).catch(() => null);
+          if (custodyRes && custodyRes.success && Array.isArray(custodyRes.data)) {
+            rawActive = custodyRes.data;
+          }
+        } catch (e) {}
+      }
 
       // 2. معالجة الدفعات تحت الحساب (interim payments)
       let interimPaymentsList: any[] = [];
@@ -1815,11 +2093,20 @@ ${productsSummaryHtml}
       const deferredPieces = deferredPiecesSum;
       const deferredValue = deferredAmountSum;
 
-      // 6. الحسابات المالية الدقيقة
-      const prevBalance = Number(row.prev_balance ?? 0);
+      // 6. الحسابات المالية الدقيقة (fallback لليوميات القديمة بدون لقطة)
       const pAmount = Number(row.payment_amount ?? 0);
-      let balanceAfterPayment = Number(row.balance_after_payment ?? row.closing_amount ?? 0);
-      if (pAmount === 0 && (!row.balance_after_payment || Number(row.balance_after_payment) === 0) && prevBalance !== 0) {
+      const pAct = String(row.payment_action || '').toLowerCase();
+      const hasAfterPayVal = row.balance_after_payment !== null && row.balance_after_payment !== undefined && row.balance_after_payment !== '';
+      const hasClosingVal = row.closing_amount !== null && row.closing_amount !== undefined && row.closing_amount !== '';
+      let balanceAfterPayment = hasAfterPayVal
+        ? Number(row.balance_after_payment)
+        : (hasClosingVal ? Number(row.closing_amount) : Number(row.prev_balance ?? 0));
+      let prevBalance = Number(row.prev_balance ?? 0);
+      if (isClosedRow && (hasAfterPayVal || hasClosingVal)) {
+        if (pAct === 'collect') prevBalance = balanceAfterPayment - pAmount;
+        else if (pAct === 'pay') prevBalance = balanceAfterPayment + pAmount;
+        else prevBalance = balanceAfterPayment;
+      } else if (pAmount === 0 && (!row.balance_after_payment || Number(row.balance_after_payment) === 0) && prevBalance !== 0) {
         balanceAfterPayment = prevBalance;
       }
 

@@ -159,7 +159,7 @@ const NewProfitLossReport: React.FC = () => {
       }
     } catch (err: any) {
       console.error(err);
-      Swal.fire('خطأ', 'فشل في تحميل بيانات تقرير الأرباح والخسائر الجديد.', 'error');
+      Swal.fire('خطأ', 'فشل في تحميل بيانات تقرير الميزانية ورأس المال.', 'error');
     } finally {
       setLoading(false);
     }
@@ -747,7 +747,7 @@ const NewProfitLossReport: React.FC = () => {
       const url = URL.createObjectURL(blob);
       const link = document.createElement('a');
       link.href = url;
-      link.setAttribute('download', `تقرير_الأرباح_والخسائر_الجديد_${startDate}_إلى_${endDate}.xlsx`);
+      link.setAttribute('download', `تقرير_الميزانية_ورأس_المال_${startDate}_إلى_${endDate}.xlsx`);
       document.body.appendChild(link);
       link.click();
       document.body.removeChild(link);
@@ -782,7 +782,7 @@ const NewProfitLossReport: React.FC = () => {
             </div>
             <div>
               <div className="flex items-center gap-2">
-                <h1 className="text-xl font-black text-slate-800 dark:text-white">تقرير الأرباح و الخسائر الجديد</h1>
+                <h1 className="text-xl font-black text-slate-800 dark:text-white">الميزانية ورأس المال</h1>
                 <span className="px-2.5 py-0.5 rounded-full text-[11px] font-black bg-indigo-50 text-indigo-600 dark:bg-indigo-950/60 dark:text-indigo-400 border border-indigo-200 dark:border-indigo-800">
                   نموذج الشركة المعتمد
                 </span>

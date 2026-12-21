@@ -1707,53 +1707,86 @@ if (!function_exists('attendance_driver_pull_logs')) {
             $path = trim((string)($cfg['path'] ?? '/ISAPI/AccessControl/AcsEvent?format=json'));
             if (strpos($path, '/') !== 0) $path = '/' . $path;
 
-            // Clean local date format without timezone offset (many Hikvision terminals reject +02:00)
-            $startFormatted = date('Y-m-d\T00:00:00', strtotime($start));
-            $endFormatted   = date('Y-m-d\T23:59:59', strtotime($end));
-            $searchId       = uniqid('dp_', true);
-            $batchSize      = intval($cfg['max_results'] ?? 50);
-            if ($batchSize <= 0 || $batchSize > 100) $batchSize = 50;
+            $startTs = strtotime($start);
+            $endTs   = strtotime($end);
+            if ($startTs === false || $endTs === false) {
+                return ['success' => false, 'message' => 'صيغة تاريخ البداية أو النهاية غير صالحة.', 'items' => []];
+            }
+            if ($endTs < $startTs) {
+                $tmp = $startTs; $startTs = $endTs; $endTs = $tmp;
+            }
+
+            // Alphanumeric searchID without dots (Hikvision DS-K1A8503MF rejects dots in searchID)
+            $searchId = 'dp' . date('YmdHis') . mt_rand(100, 999);
+
+            // Hikvision DS-K1A8503MF / DS-K1T terminals enforce maxResults <= 30 (often 24 or 30); > 30 triggers 0x60000001 badParameters
+            $batchSize = intval($cfg['max_results'] ?? 24);
+            if ($batchSize <= 0 || $batchSize > 30) $batchSize = 24;
+
+            $tzOffset = date('P', $startTs); // e.g. +02:00
+            $timeVariants = [
+                ['start' => date('Y-m-d\T00:00:00', $startTs) . $tzOffset, 'end' => date('Y-m-d\T23:59:59', $endTs) . $tzOffset, 'major' => 5, 'minor' => 0],
+                ['start' => date('Y-m-d\T00:00:00', $startTs),             'end' => date('Y-m-d\T23:59:59', $endTs),             'major' => 5, 'minor' => 0],
+                ['start' => date('Y-m-d\T00:00:00', $startTs) . $tzOffset, 'end' => date('Y-m-d\T23:59:59', $endTs) . $tzOffset, 'major' => 0, 'minor' => 0],
+                ['start' => date('Y-m-d\T00:00:00', $startTs),             'end' => date('Y-m-d\T23:59:59', $endTs),             'major' => 0, 'minor' => 0],
+                ['start' => date('Y-m-d\T00:00:00\Z', $startTs),           'end' => date('Y-m-d\T23:59:59\Z', $endTs),           'major' => 5, 'minor' => 0],
+            ];
 
             $logs = [];
             $position = 0;
             $hasMore = true;
-            $loopLimit = 200; // max 10000 records per pull
+            $loopLimit = 400; // up to ~9600 records per pull
+            $activeVariant = null;
 
             while ($hasMore && $loopLimit-- > 0) {
-                $payload = [
-                    'AcsEventCond' => [
-                        'searchID' => $searchId,
-                        'searchResultPosition' => $position,
-                        'maxResults' => $batchSize,
-                        'major' => 5, // Access Control Event
-                        'minor' => 0,
-                        'startTime' => $startFormatted,
-                        'endTime' => $endFormatted
-                    ]
-                ];
-
                 $j = null;
-                try {
-                    $j = hik_isapi_request($device, $path, 'POST', $payload, 15);
-                } catch (Exception $e) {
-                    // If major/minor filter is not supported by terminal firmware, retry without them
+                $lastErr = null;
+
+                if ($activeVariant !== null) {
+                    $payload = [
+                        'AcsEventCond' => [
+                            'searchID' => $searchId,
+                            'searchResultPosition' => $position,
+                            'maxResults' => $batchSize,
+                            'major' => $activeVariant['major'],
+                            'minor' => $activeVariant['minor'],
+                            'startTime' => $activeVariant['start'],
+                            'endTime' => $activeVariant['end']
+                        ]
+                    ];
                     try {
-                        $fallbackPayload = [
+                        $j = hik_isapi_request($device, $path, 'POST', $payload, 20);
+                    } catch (Exception $e) {
+                        $lastErr = $e;
+                    }
+                } else {
+                    foreach ($timeVariants as $variant) {
+                        $payload = [
                             'AcsEventCond' => [
                                 'searchID' => $searchId,
                                 'searchResultPosition' => $position,
                                 'maxResults' => $batchSize,
-                                'startTime' => $startFormatted,
-                                'endTime' => $endFormatted
+                                'major' => $variant['major'],
+                                'minor' => $variant['minor'],
+                                'startTime' => $variant['start'],
+                                'endTime' => $variant['end']
                             ]
                         ];
-                        $j = hik_isapi_request($device, $path, 'POST', $fallbackPayload, 15);
-                    } catch (Exception $ex) {
-                        if (empty($logs)) {
-                            return ['success' => false, 'message' => 'خطأ في سحب حركات الجهاز: ' . $ex->getMessage(), 'items' => []];
+                        try {
+                            $j = hik_isapi_request($device, $path, 'POST', $payload, 20);
+                            $activeVariant = $variant;
+                            break;
+                        } catch (Exception $e) {
+                            $lastErr = $e;
                         }
-                        break;
                     }
+                }
+
+                if ($j === null) {
+                    if (empty($logs) && $lastErr !== null) {
+                        return ['success' => false, 'message' => 'خطأ في سحب حركات الجهاز: ' . $lastErr->getMessage(), 'items' => []];
+                    }
+                    break;
                 }
 
                 if (!is_array($j)) break;
@@ -1799,9 +1832,11 @@ if (!function_exists('attendance_driver_pull_logs')) {
 
                 $responseStatus = strtoupper((string)($wrapper['responseStatusStrg'] ?? $j['responseStatusStrg'] ?? ''));
                 $totalMatches = intval($wrapper['totalMatches'] ?? $j['totalMatches'] ?? 0);
-                $position += $batchCount;
+                $numOfMatches = intval($wrapper['numOfMatches'] ?? $j['numOfMatches'] ?? $batchCount);
+                $step = max($batchCount, $numOfMatches);
+                $position += $step;
 
-                if ($batchCount === 0 || $responseStatus === 'OK' || ($totalMatches > 0 && $position >= $totalMatches)) {
+                if ($step === 0 || $responseStatus === 'OK' || $responseStatus === 'NO MATCH' || ($totalMatches > 0 && $position >= $totalMatches)) {
                     $hasMore = false;
                 }
             }
@@ -2619,7 +2654,7 @@ function ensure_rep_daily_journal_table($pdo) {
     if ($checked) return;
     if ($pdo->inTransaction()) return;
     try {
-        $pdo->query("SELECT is_closed, daily_code, orders_json, closed_at, closed_by, prev_balance, payment_action, payment_amount, balance_after_payment, delivered_value, returned_value, postponed_value, interim_payment_amount, interim_payments_json, idempotency_token FROM rep_daily_journal LIMIT 1");
+        $pdo->query("SELECT is_closed, daily_code, orders_json, closed_at, closed_by, prev_balance, payment_action, payment_amount, balance_after_payment, delivered_value, returned_value, postponed_value, interim_payment_amount, interim_payments_json, idempotency_token, close_snapshot_json FROM rep_daily_journal LIMIT 1");
         $checked = true;
     } catch (Exception $e) {
         if ($pdo->inTransaction()) return;
@@ -2674,6 +2709,7 @@ function ensure_rep_daily_journal_table($pdo) {
         if (!column_exists($pdo, 'rep_daily_journal', 'interim_payment_amount')) execute_query($pdo, "ALTER TABLE rep_daily_journal ADD COLUMN interim_payment_amount DECIMAL(14,2) DEFAULT 0");
         if (!column_exists($pdo, 'rep_daily_journal', 'interim_payments_json'))  execute_query($pdo, "ALTER TABLE rep_daily_journal ADD COLUMN interim_payments_json LONGTEXT NULL");
         if (!column_exists($pdo, 'rep_daily_journal', 'idempotency_token'))      execute_query($pdo, "ALTER TABLE rep_daily_journal ADD COLUMN idempotency_token VARCHAR(64) NULL");
+        if (!column_exists($pdo, 'rep_daily_journal', 'close_snapshot_json'))    execute_query($pdo, "ALTER TABLE rep_daily_journal ADD COLUMN close_snapshot_json LONGTEXT NULL");
         try { execute_query($pdo, "ALTER TABLE rep_daily_journal ADD INDEX idx_rep_open_journal (rep_id, is_closed)"); } catch (Exception $idxEx) {}
         try { execute_query($pdo, "ALTER TABLE rep_daily_journal ADD INDEX idx_rdj_token (idempotency_token)"); } catch (Exception $tIdxEx) {}
         try { execute_query($pdo, "ALTER TABLE rep_daily_journal ADD INDEX idx_rdj_closed_at (is_closed, closed_at)"); } catch (Exception $idxEx) {}
@@ -2684,6 +2720,11 @@ function ensure_rep_daily_journal_table($pdo) {
             execute_query($pdo, "ALTER TABLE rep_daily_journal ADD COLUMN idempotency_token VARCHAR(64) NULL");
             execute_query($pdo, "ALTER TABLE rep_daily_journal ADD INDEX idx_rdj_token (idempotency_token)");
         } catch (Exception $exTok) {}
+    }
+    if (!column_exists($pdo, 'rep_daily_journal', 'close_snapshot_json')) {
+        try {
+            execute_query($pdo, "ALTER TABLE rep_daily_journal ADD COLUMN close_snapshot_json LONGTEXT NULL");
+        } catch (Exception $exSnap) {}
     }
 }
 
@@ -3539,6 +3580,15 @@ function attendance_get_shift($pdo, $employee_id, $work_date) {
         $shiftStmt = execute_query($pdo, "SELECT * FROM attendance_shifts WHERE id = ? LIMIT 1", [$defaultId]);
         return $shiftStmt->fetch(PDO::FETCH_ASSOC) ?: null;
     }
+
+    // Fallback: if employee has no schedules at all and no default_shift_id, use the sole shift if only 1 shift exists
+    $hasAnySched = intval(execute_query($pdo, "SELECT COUNT(*) FROM attendance_schedules WHERE employee_id = ?", [$employee_id])->fetchColumn() ?? 0);
+    if ($hasAnySched === 0) {
+        $allShifts = execute_query($pdo, "SELECT * FROM attendance_shifts ORDER BY id ASC LIMIT 2")->fetchAll(PDO::FETCH_ASSOC);
+        if (count($allShifts) === 1) {
+            return $allShifts[0];
+        }
+    }
     return null;
 }
 
@@ -3642,8 +3692,11 @@ function attendance_calculate_summary($pdo, $employee_id, $work_date, $shift) {
 
     $stmt = execute_query(
         $pdo,
-        "SELECT MIN(check_time) as first_in, MAX(check_time) as last_out FROM attendance_logs WHERE employee_id = ? AND check_time BETWEEN ? AND ?",
-        [$employee_id, $searchStart->format('Y-m-d H:i:s'), $searchEnd->format('Y-m-d H:i:s')]
+        "SELECT MIN(l.check_time) as first_in, MAX(l.check_time) as last_out
+         FROM attendance_logs l
+         LEFT JOIN attendance_device_users adu ON adu.device_id = l.device_id AND adu.device_user_id = l.device_user_id
+         WHERE (l.employee_id = ? OR adu.employee_id = ?) AND l.check_time BETWEEN ? AND ?",
+        [$employee_id, $employee_id, $searchStart->format('Y-m-d H:i:s'), $searchEnd->format('Y-m-d H:i:s')]
     );
     $row = $stmt->fetch(PDO::FETCH_ASSOC);
     $firstIn = $row['first_in'] ?? null;
@@ -3657,19 +3710,31 @@ function attendance_generate_summary_range($pdo, $start, $end) {
         throw new Exception('start_date and end_date required.');
     }
 
-    $employeesStmt = execute_query($pdo, "SELECT id FROM employees WHERE status = 'active' AND attendance_enabled = 1");
+    $employeesStmt = execute_query($pdo, "SELECT id, hire_date FROM employees WHERE status = 'active' AND attendance_enabled = 1");
     $employees = $employeesStmt->fetchAll(PDO::FETCH_ASSOC);
 
     $startDt = new DateTime($start);
+    $startDt->setTime(0, 0, 0);
     $endDt = new DateTime($end);
     $endDt->setTime(0, 0, 0);
+    // Do not mark future dates as absent
+    $todayDt = new DateTime(date('Y-m-d'));
+    $todayDt->setTime(0, 0, 0);
+    if ($endDt > $todayDt) {
+        $endDt = $todayDt;
+    }
 
     $upsert = $pdo->prepare("INSERT INTO attendance_daily_summary (employee_id, shift_id, work_date, first_in, last_out, late_minutes, early_leave_minutes, overtime_minutes, is_absent, status, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NOW()) ON DUPLICATE KEY UPDATE shift_id = VALUES(shift_id), first_in = VALUES(first_in), last_out = VALUES(last_out), late_minutes = VALUES(late_minutes), early_leave_minutes = VALUES(early_leave_minutes), overtime_minutes = VALUES(overtime_minutes), is_absent = VALUES(is_absent), status = VALUES(status), updated_at = NOW()");
 
     foreach ($employees as $emp) {
+        $hireDateStr = !empty($emp['hire_date']) ? substr((string)$emp['hire_date'], 0, 10) : null;
         $cursor = clone $startDt;
         while ($cursor <= $endDt) {
             $work_date = $cursor->format('Y-m-d');
+            if ($hireDateStr && $work_date < $hireDateStr) {
+                $cursor->modify('+1 day');
+                continue;
+            }
             if (attendance_is_holiday($pdo, $work_date)) {
                 $upsert->execute([$emp['id'], null, $work_date, null, null, 0, 0, 0, 0, 'holiday']);
                 $cursor->modify('+1 day');
@@ -9449,6 +9514,282 @@ switch ($module) {
             }
             $stmt = execute_query($pdo, "SELECT s.*, e.name as employee_name FROM attendance_daily_summary s JOIN employees e ON s.employee_id = e.id WHERE s.work_date BETWEEN ? AND ? ORDER BY s.work_date ASC", [$start, $end]);
             echo json_encode(['success' => true, 'data' => $stmt->fetchAll(PDO::FETCH_ASSOC)]);
+            break;
+        }
+
+        if ($action === 'getEmployeeSalaries') {
+            $month = trim((string)($_GET['month'] ?? ''));
+            $start = trim((string)($_GET['start_date'] ?? ''));
+            $end   = trim((string)($_GET['end_date'] ?? ''));
+            if ($month && preg_match('/^\d{4}-\d{2}$/', $month)) {
+                if (!$start) $start = $month . '-01';
+                if (!$end)   $end   = date('Y-m-t', strtotime($start));
+            }
+            if (!$start) $start = date('Y-m-01');
+            if (!$end)   $end   = date('Y-m-t', strtotime($start));
+
+            $autoGen = !isset($_GET['auto_generate']) || filter_var($_GET['auto_generate'], FILTER_VALIDATE_BOOLEAN);
+            if ($autoGen && function_exists('attendance_generate_summary_range')) {
+                try {
+                    attendance_generate_summary_range($pdo, $start, $end);
+                } catch (Throwable $eGen) {}
+            }
+
+            // Get all active employees linked to a fingerprint device
+            $empRows = execute_query(
+                $pdo,
+                "SELECT e.id, e.name, e.job_title, e.salary, e.hire_date, e.default_shift_id,
+                        adu.device_id, adu.device_user_id,
+                        d.name AS device_name,
+                        ds.name AS default_shift_name
+                 FROM employees e
+                 INNER JOIN attendance_device_users adu ON adu.employee_id = e.id
+                 LEFT JOIN attendance_devices d ON d.id = adu.device_id
+                 LEFT JOIN attendance_shifts ds ON ds.id = e.default_shift_id
+                 WHERE e.status = 'active'
+                 ORDER BY e.name ASC, e.id ASC"
+            )->fetchAll(PDO::FETCH_ASSOC);
+
+            // Deduplicate if an employee is mapped to multiple devices (keep all device codes in label)
+            $empById = [];
+            foreach ($empRows as $er) {
+                $eid = intval($er['id']);
+                if (!isset($empById[$eid])) {
+                    $empById[$eid] = $er;
+                    $empById[$eid]['device_codes'] = [];
+                }
+                $codeLbl = ($er['device_name'] ? ($er['device_name'] . ' #') : '#') . $er['device_user_id'];
+                if (!in_array($codeLbl, $empById[$eid]['device_codes'], true)) {
+                    $empById[$eid]['device_codes'][] = $codeLbl;
+                }
+            }
+
+            $empIds = array_keys($empById);
+            $attMap = [];
+            $txMap = [];
+            $shiftNamesMap = [];
+
+            if (!empty($empIds)) {
+                $inIds = implode(',', array_map('intval', $empIds));
+
+                $attStmt = execute_query(
+                    $pdo,
+                    "SELECT s.*, sh.name AS shift_name,
+                            COALESCE(sh.late_penalty_per_minute, 0) AS late_penalty_per_minute,
+                            COALESCE(sh.early_leave_penalty_per_minute, 0) AS early_leave_penalty_per_minute,
+                            COALESCE(sh.absence_penalty_per_day, 0) AS absence_penalty_per_day,
+                            COALESCE(sh.overtime_rate_per_hour, 0) AS overtime_rate_per_hour
+                     FROM attendance_daily_summary s
+                     LEFT JOIN attendance_shifts sh ON sh.id = s.shift_id
+                     WHERE s.employee_id IN ($inIds) AND s.work_date BETWEEN ? AND ?
+                     ORDER BY s.work_date ASC",
+                    [$start, $end]
+                );
+                while ($ar = $attStmt->fetch(PDO::FETCH_ASSOC)) {
+                    $eid = intval($ar['employee_id']);
+                    $attMap[$eid][] = $ar;
+                    if (!empty($ar['shift_name'])) {
+                        $shiftNamesMap[$eid] = $ar['shift_name'];
+                    }
+                }
+
+                if (table_exists($pdo, 'employee_transactions')) {
+                    $txStmt = execute_query(
+                        $pdo,
+                        "SELECT id, employee_id, amount, type, date, notes, status
+                         FROM employee_transactions
+                         WHERE employee_id IN ($inIds) AND date BETWEEN ? AND ?
+                         ORDER BY date ASC, id ASC",
+                        [$start, $end]
+                    );
+                    while ($tr = $txStmt->fetch(PDO::FETCH_ASSOC)) {
+                        $txMap[intval($tr['employee_id'])][] = $tr;
+                    }
+                }
+            }
+
+            // Fallback shift name if employee has a schedule or single global shift
+            $singleShiftName = null;
+            $allSh = execute_query($pdo, "SELECT name FROM attendance_shifts ORDER BY id ASC LIMIT 2")->fetchAll(PDO::FETCH_ASSOC);
+            if (count($allSh) === 1) $singleShiftName = $allSh[0]['name'];
+
+            $resultRows = [];
+            $seq = 1;
+            $totBase = 0.0; $totDed = 0.0; $totAdd = 0.0; $totNet = 0.0;
+            $totPresent = 0; $totAbsent = 0; $totLateMins = 0; $totOvertimeMins = 0;
+
+            foreach ($empById as $eid => $emp) {
+                $baseSalary = round(floatval($emp['salary'] ?? 0), 2);
+                $rowsForEmp = $attMap[$eid] ?? [];
+
+                $presentDays = 0;
+                $lateDays = 0;
+                $absentDays = 0;
+                $holidayDays = 0;
+                $lateMinutes = 0;
+                $earlyMinutes = 0;
+                $overtimeMinutes = 0;
+
+                $latePenalty = 0.0;
+                $earlyPenalty = 0.0;
+                $absencePenalty = 0.0;
+                $overtimeBonus = 0.0;
+
+                foreach ($rowsForEmp as $ar) {
+                    $st = strtolower((string)($ar['status'] ?? ''));
+                    if ($st === 'holiday') {
+                        $holidayDays++;
+                        continue;
+                    }
+                    $isAbs = intval($ar['is_absent'] ?? 0);
+                    $lm = intval($ar['late_minutes'] ?? 0);
+                    $em = intval($ar['early_leave_minutes'] ?? 0);
+                    $om = intval($ar['overtime_minutes'] ?? 0);
+
+                    if ($isAbs === 1 || $st === 'absent') {
+                        $absentDays++;
+                        $absencePenalty += floatval($ar['absence_penalty_per_day'] ?? 0);
+                    } else {
+                        $presentDays++;
+                        if ($lm > 0) $lateDays++;
+                    }
+                    $lateMinutes += $lm;
+                    $earlyMinutes += $em;
+                    $overtimeMinutes += $om;
+
+                    $latePenalty   += $lm * floatval($ar['late_penalty_per_minute'] ?? 0);
+                    $earlyPenalty  += $em * floatval($ar['early_leave_penalty_per_minute'] ?? 0);
+                    $overtimeBonus += ($om / 60.0) * floatval($ar['overtime_rate_per_hour'] ?? 0);
+                }
+
+                $latePenalty    = round($latePenalty, 2);
+                $earlyPenalty   = round($earlyPenalty, 2);
+                $absencePenalty = round($absencePenalty, 2);
+                $overtimeBonus  = round($overtimeBonus, 2);
+
+                $deductionItems = [];
+                $additionItems  = [];
+
+                if ($absencePenalty > 0) {
+                    $deductionItems[] = [
+                        'category' => 'absence',
+                        'reason'   => "خصم غياب ({$absentDays} يوم)",
+                        'amount'   => $absencePenalty
+                    ];
+                }
+                if ($latePenalty > 0) {
+                    $deductionItems[] = [
+                        'category' => 'late',
+                        'reason'   => "خصم تأخير ({$lateMinutes} دقيقة)",
+                        'amount'   => $latePenalty
+                    ];
+                }
+                if ($earlyPenalty > 0) {
+                    $deductionItems[] = [
+                        'category' => 'early_leave',
+                        'reason'   => "خصم خروج مبكر ({$earlyMinutes} دقيقة)",
+                        'amount'   => $earlyPenalty
+                    ];
+                }
+                if ($overtimeBonus > 0) {
+                    $otHrs = round($overtimeMinutes / 60.0, 2);
+                    $additionItems[] = [
+                        'category' => 'overtime',
+                        'reason'   => "وقت إضافي ({$otHrs} ساعة)",
+                        'amount'   => $overtimeBonus
+                    ];
+                }
+
+                foreach (($txMap[$eid] ?? []) as $tx) {
+                    $tType = strtolower((string)($tx['type'] ?? ''));
+                    $tAmt  = round(abs(floatval($tx['amount'] ?? 0)), 2);
+                    if ($tAmt <= 0) continue;
+                    $tNote = trim((string)($tx['notes'] ?? ''));
+                    $tDate = !empty($tx['date']) ? substr((string)$tx['date'], 0, 10) : '';
+                    if ($tType === 'advance') {
+                        $deductionItems[] = [
+                            'category' => 'advance',
+                            'reason'   => 'سلفة' . ($tDate ? " ({$tDate})" : '') . ($tNote ? ": {$tNote}" : ''),
+                            'amount'   => $tAmt
+                        ];
+                    } elseif ($tType === 'penalty') {
+                        $deductionItems[] = [
+                            'category' => 'penalty',
+                            'reason'   => 'خصم / جزاء' . ($tDate ? " ({$tDate})" : '') . ($tNote ? ": {$tNote}" : ''),
+                            'amount'   => $tAmt
+                        ];
+                    } elseif ($tType === 'bonus') {
+                        $additionItems[] = [
+                            'category' => 'bonus',
+                            'reason'   => 'مكافأة / حافز' . ($tDate ? " ({$tDate})" : '') . ($tNote ? ": {$tNote}" : ''),
+                            'amount'   => $tAmt
+                        ];
+                    }
+                }
+
+                $totalDeductions = round(array_sum(array_column($deductionItems, 'amount')), 2);
+                $totalAdditions  = round(array_sum(array_column($additionItems, 'amount')), 2);
+                $netSalary       = round($baseSalary + $totalAdditions - $totalDeductions, 2);
+
+                $shiftName = $shiftNamesMap[$eid] ?? $emp['default_shift_name'] ?? $singleShiftName ?? 'غير محدد';
+
+                $totBase += $baseSalary;
+                $totDed  += $totalDeductions;
+                $totAdd  += $totalAdditions;
+                $totNet  += $netSalary;
+                $totPresent += $presentDays;
+                $totAbsent  += $absentDays;
+                $totLateMins += $lateMinutes;
+                $totOvertimeMins += $overtimeMinutes;
+
+                $resultRows[] = [
+                    'seq'                 => $seq++,
+                    'employee_id'         => $eid,
+                    'employee_name'       => $emp['name'],
+                    'job_title'           => $emp['job_title'] ?: '-',
+                    'device_codes'        => implode('، ', $emp['device_codes']),
+                    'device_user_id'      => $emp['device_user_id'],
+                    'device_name'         => $emp['device_name'] ?: '-',
+                    'shift_name'          => $shiftName,
+                    'base_salary'         => $baseSalary,
+                    'present_days'        => $presentDays,
+                    'absent_days'         => $absentDays,
+                    'holiday_days'        => $holidayDays,
+                    'late_days'           => $lateDays,
+                    'late_minutes'        => $lateMinutes,
+                    'early_leave_minutes' => $earlyMinutes,
+                    'overtime_minutes'    => $overtimeMinutes,
+                    'overtime_hours'      => round($overtimeMinutes / 60.0, 2),
+                    'deduction_items'     => $deductionItems,
+                    'addition_items'      => $additionItems,
+                    'total_deductions'    => $totalDeductions,
+                    'total_additions'     => $totalAdditions,
+                    'net_salary'          => $netSalary,
+                ];
+            }
+
+            echo json_encode([
+                'success' => true,
+                'data' => [
+                    'rows' => $resultRows,
+                    'totals' => [
+                        'employees_count'  => count($resultRows),
+                        'base_salary'      => round($totBase, 2),
+                        'total_deductions' => round($totDed, 2),
+                        'total_additions'  => round($totAdd, 2),
+                        'net_salary'       => round($totNet, 2),
+                        'present_days'     => $totPresent,
+                        'absent_days'      => $totAbsent,
+                        'late_minutes'     => $totLateMins,
+                        'overtime_minutes' => $totOvertimeMins,
+                    ],
+                    'meta' => [
+                        'start_date' => $start,
+                        'end_date'   => $end,
+                        'count'      => count($resultRows),
+                    ]
+                ]
+            ], JSON_UNESCAPED_UNICODE);
             break;
         }
 
@@ -15878,6 +16219,17 @@ switch ($module) {
                 $postPieces  = isset($input['postponed_pieces']) ? intval($input['postponed_pieces']) : (isset($input['deferred_pieces']) ? intval($input['deferred_pieces']) : (isset($input['pieces_postponed']) ? intval($input['pieces_postponed']) : null));
                 $postVal     = isset($input['postponed_value']) ? floatval($input['postponed_value']) : (isset($input['deferred_value']) ? floatval($input['deferred_value']) : null);
 
+                $closeSnapshotRaw = $input['close_snapshot'] ?? null;
+                $closeSnapshotJson = null;
+                if ($closeSnapshotRaw !== null) {
+                    if (is_string($closeSnapshotRaw)) {
+                        $trimmedSnap = trim($closeSnapshotRaw);
+                        if ($trimmedSnap !== '') $closeSnapshotJson = $trimmedSnap;
+                    } elseif (is_array($closeSnapshotRaw)) {
+                        $closeSnapshotJson = json_encode($closeSnapshotRaw, JSON_UNESCAPED_UNICODE);
+                    }
+                }
+
                 if ($prevBalance === null) {
                     try {
                         $repRelatedType = pick_allowed_enum($pdo, 'transactions', 'related_to_type', 'rep', ['rep','employee','none']);
@@ -15911,15 +16263,15 @@ switch ($module) {
                         orders_delivered_count, pieces_delivered, delivered_value,
                         orders_returned_count, pieces_returned, returned_value,
                         orders_postponed_count, pieces_postponed, postponed_value,
-                        created_at
-                    ) VALUES (?, CURDATE(), ?, 1, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)";
+                        close_snapshot_json, created_at
+                    ) VALUES (?, CURDATE(), ?, 1, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)";
                     execute_query($pdo, $insertSql, [
                         $repId, $employeeInput ?: null, $cairoNow, $userIdInput > 0 ? $userIdInput : null,
                         $prevBalance, $paymentAction, $paymentAmount, $balanceAfterPayment, $balanceAfterPayment,
                         $delivCount ?: 0, $delivPieces ?: 0, $delivVal ?: 0,
                         $retCount ?: 0, $retPieces ?: 0, $retVal ?: 0,
                         $postCount ?: 0, $postPieces ?: 0, $postVal ?: 0,
-                        $cairoNow
+                        $closeSnapshotJson, $cairoNow
                     ]);
                     $newJournalId = intval($pdo->lastInsertId());
                     $dailyCode = 'DLY-' . str_pad($newJournalId, 5, '0', STR_PAD_LEFT);
@@ -15991,6 +16343,10 @@ switch ($module) {
                 if ($postVal !== null) {
                     $updateFields[] = "postponed_value = ?";
                     $updateParams[] = $postVal;
+                }
+                if ($closeSnapshotJson !== null) {
+                    $updateFields[] = "close_snapshot_json = ?";
+                    $updateParams[] = $closeSnapshotJson;
                 }
 
                 $updateSql = "UPDATE rep_daily_journal SET " . implode(', ', $updateFields) . " WHERE id = ?";
@@ -16688,6 +17044,8 @@ switch ($module) {
 
                 $selectedJournalIds = !empty($journalIds) ? $journalIds : ($journalId > 0 ? [$journalId] : []);
                 $openDailyCreatedAt = null;
+                $journalWindowStart = null;
+                $journalWindowEnd = null;
 
                 if (empty($selectedJournalIds)) {
                     $openJrnl = execute_query($pdo, "SELECT id, journal_date, created_at FROM rep_daily_journal WHERE rep_id = ? AND is_closed = 0 ORDER BY id DESC LIMIT 1", [$repId])->fetch(PDO::FETCH_ASSOC);
@@ -16695,6 +17053,7 @@ switch ($module) {
                         $journalId = intval($openJrnl['id']);
                         $selectedJournalIds = [$journalId];
                         $openDailyCreatedAt = $openJrnl['created_at'] ?? null;
+                        $journalWindowStart = $openDailyCreatedAt;
                     } else {
                         // Rep has no open daily and no journal specified -> return empty immediately
                         if (ob_get_length()) ob_clean();
@@ -16713,9 +17072,14 @@ switch ($module) {
                     }
                 } else {
                     $firstJid = intval($selectedJournalIds[0]);
-                    $jRowCheck = execute_query($pdo, "SELECT created_at, is_closed FROM rep_daily_journal WHERE id = ? LIMIT 1", [$firstJid])->fetch(PDO::FETCH_ASSOC);
-                    if ($jRowCheck && intval($jRowCheck['is_closed'] ?? 0) === 0) {
-                        $openDailyCreatedAt = $jRowCheck['created_at'] ?? null;
+                    $jRowCheck = execute_query($pdo, "SELECT created_at, closed_at, is_closed FROM rep_daily_journal WHERE id = ? LIMIT 1", [$firstJid])->fetch(PDO::FETCH_ASSOC);
+                    if ($jRowCheck) {
+                        $journalWindowStart = $jRowCheck['created_at'] ?? null;
+                        if (intval($jRowCheck['is_closed'] ?? 0) === 0) {
+                            $openDailyCreatedAt = $jRowCheck['created_at'] ?? null;
+                        } else {
+                            $journalWindowEnd = $jRowCheck['closed_at'] ?? null;
+                        }
                     }
                 }
 
@@ -16865,9 +17229,13 @@ switch ($module) {
                             if (table_exists($pdo, 'product_movements')) {
                                 $pmJournalDateCond = "";
                                 $pmParams = [$oid];
-                                if (!empty($openDailyCreatedAt)) {
-                                    $pmJournalDateCond = " AND pm.created_at >= ? ";
-                                    $pmParams[] = $openDailyCreatedAt;
+                                if (!empty($journalWindowStart)) {
+                                    $pmJournalDateCond .= " AND pm.created_at >= ? ";
+                                    $pmParams[] = $journalWindowStart;
+                                }
+                                if (!empty($journalWindowEnd)) {
+                                    $pmJournalDateCond .= " AND pm.created_at <= ? ";
+                                    $pmParams[] = $journalWindowEnd;
                                 }
                                 $mvRow = execute_query($pdo,
                                     // Only use 'order_partial_return' movements (from partialReturn API).
@@ -22172,42 +22540,69 @@ switch ($module) {
                 $repId = isset($_GET['rep_id']) && is_numeric($_GET['rep_id']) ? intval($_GET['rep_id']) : null;
                 $viewMode = isset($_GET['view_mode']) ? trim($_GET['view_mode']) : 'rep_summary';
 
-                $where = [];
-                $params = [];
-
+                // 1) Start-of-day journals: strictly filtered by journal start date (j.journal_date)
+                $startWhere = [];
+                $startParams = [];
                 if ($start) {
-                    $where[] = "DATE(COALESCE(j.closed_at, j.journal_date)) >= ?";
-                    $params[] = $start;
+                    $startWhere[] = "DATE(j.journal_date) >= ?";
+                    $startParams[] = $start;
                 }
                 if ($end) {
-                    $where[] = "DATE(COALESCE(j.closed_at, j.journal_date)) <= ?";
-                    $params[] = $end;
+                    $startWhere[] = "DATE(j.journal_date) <= ?";
+                    $startParams[] = $end;
                 }
                 if ($repId) {
-                    $where[] = "j.rep_id = ?";
-                    $params[] = $repId;
+                    $startWhere[] = "j.rep_id = ?";
+                    $startParams[] = $repId;
                 }
+                $startWhereSql = count($startWhere) > 0 ? "WHERE " . implode(" AND ", $startWhere) : "";
 
-                $whereSql = count($where) > 0 ? "WHERE " . implode(" AND ", $where) : "";
-
-                $sql = "
+                $startSql = "
                     SELECT 
                         j.*,
                         COALESCE(u.name, j.employee, CONCAT('مندوب #', j.rep_id)) as rep_name,
                         u.phone as rep_phone
                     FROM rep_daily_journal j
                     LEFT JOIN users u ON u.id = j.rep_id
-                    $whereSql
+                    $startWhereSql
                     ORDER BY j.journal_date ASC, j.rep_id ASC, j.id ASC
                 ";
+                $rawStartJournals = execute_query($pdo, $startSql, $startParams)->fetchAll(PDO::FETCH_ASSOC);
 
-                $stmt = execute_query($pdo, $sql, $params);
-                $rawJournals = $stmt->fetchAll(PDO::FETCH_ASSOC);
+                // 2) Closed journals: strictly filtered by closed status (is_closed = 1) and close date
+                $closeWhere = ["j.is_closed = 1"];
+                $closeParams = [];
+                if ($start) {
+                    $closeWhere[] = "DATE(COALESCE(j.closed_at, j.journal_date)) >= ?";
+                    $closeParams[] = $start;
+                }
+                if ($end) {
+                    $closeWhere[] = "DATE(COALESCE(j.closed_at, j.journal_date)) <= ?";
+                    $closeParams[] = $end;
+                }
+                if ($repId) {
+                    $closeWhere[] = "j.rep_id = ?";
+                    $closeParams[] = $repId;
+                }
+                $closeWhereSql = "WHERE " . implode(" AND ", $closeWhere);
 
+                $closeSql = "
+                    SELECT 
+                        j.*,
+                        COALESCE(u.name, j.employee, CONCAT('مندوب #', j.rep_id)) as rep_name,
+                        u.phone as rep_phone
+                    FROM rep_daily_journal j
+                    LEFT JOIN users u ON u.id = j.rep_id
+                    $closeWhereSql
+                    ORDER BY COALESCE(j.closed_at, CONCAT(j.journal_date, ' 23:59:59')) ASC, j.rep_id ASC, j.id ASC
+                ";
+                $rawCloseJournals = execute_query($pdo, $closeSql, $closeParams)->fetchAll(PDO::FETCH_ASSOC);
+
+                // Load transactions for all reps appearing in either start or close journals
                 $repTxMap = [];
                 $repIdsInJournals = array_values(array_unique(array_filter(array_map(function($jr) {
                     return intval($jr['rep_id'] ?? 0);
-                }, $rawJournals))));
+                }, array_merge($rawStartJournals, $rawCloseJournals)))));
 
                 if (!empty($repIdsInJournals) && table_exists($pdo, 'transactions')) {
                     $repRelType = pick_allowed_enum($pdo, 'transactions', 'related_to_type', 'rep', ['rep', 'employee', 'none']);
@@ -22228,13 +22623,48 @@ switch ($module) {
                     }
                 }
 
+                // Also load each rep's ordered journal timestamps so open journals can bound their start_daily payment window accurately
+                $repNextJournalCreatedMap = [];
+                if (!empty($repIdsInJournals)) {
+                    $inRepsSql = implode(',', $repIdsInJournals);
+                    $allJStmt = execute_query(
+                        $pdo,
+                        "SELECT id, rep_id, created_at, journal_date FROM rep_daily_journal WHERE rep_id IN ($inRepsSql) ORDER BY rep_id ASC, id ASC"
+                    );
+                    $byRepAllJ = [];
+                    while ($aj = $allJStmt->fetch(PDO::FETCH_ASSOC)) {
+                        $byRepAllJ[intval($aj['rep_id'])][] = $aj;
+                    }
+                    foreach ($byRepAllJ as $rId => $jList) {
+                        $cnt = count($jList);
+                        for ($idx = 0; $idx < $cnt; $idx++) {
+                            $curId = intval($jList[$idx]['id']);
+                            if ($idx + 1 < $cnt) {
+                                $nxt = $jList[$idx + 1];
+                                $repNextJournalCreatedMap[$curId] = !empty($nxt['created_at']) ? $nxt['created_at'] : ($nxt['journal_date'] . ' 00:00:00');
+                            }
+                        }
+                    }
+                }
+
                 // Helper: compute opening balance before journal $j started, start-of-day payments,
-                // closing balance at cutoff, and fines/incentives within a time window from transactions.
-                $computeJournalMetricsFromTx = function($rId, $j, $cutoffDateTime) use (&$repTxMap) {
+                // and closing balance at cutoff from transactions.
+                $computeJournalMetricsFromTx = function($rId, $j, $cutoffDateTime) use (&$repTxMap, &$repNextJournalCreatedMap) {
                     $txList = $repTxMap[$rId] ?? [];
+                    $jId = intval($j['id'] ?? 0);
                     $jCreatedAt = !empty($j['created_at']) ? $j['created_at'] : ($j['journal_date'] . ' 00:00:00');
                     $jCreatedTs = strtotime($jCreatedAt);
                     $cutoffTs = strtotime($cutoffDateTime);
+
+                    // Window for start_daily payments belonging to this journal (covers initial start + any follow-up additions to same open journal)
+                    $jClosed = intval($j['is_closed'] ?? 0) === 1;
+                    if ($jClosed && !empty($j['closed_at'])) {
+                        $startPayWindowEndTs = strtotime($j['closed_at']);
+                    } elseif (isset($repNextJournalCreatedMap[$jId])) {
+                        $startPayWindowEndTs = strtotime($repNextJournalCreatedMap[$jId]) - 15;
+                    } else {
+                        $startPayWindowEndTs = PHP_INT_MAX;
+                    }
 
                     $openingTxIds = [];
                     $startPaidCollected = 0.0;
@@ -22242,17 +22672,24 @@ switch ($module) {
 
                     foreach ($txList as $tx) {
                         $txTs = strtotime($tx['transaction_date'] ?? '');
-                        if (abs($txTs - $jCreatedTs) > 15) continue;
                         $det = json_decode($tx['details'] ?? '{}', true) ?: [];
                         $ctx = strtolower(trim((string)($det['context'] ?? '')));
                         $act = strtolower(trim((string)($det['action'] ?? '')));
                         $amt = floatval($tx['amount'] ?? 0);
-                        if ($ctx === 'start_daily' || $act === 'startdaily') {
-                            $openingTxIds[intval($tx['id'])] = true;
+
+                        // Identify initial opening transactions near created_at for prev_balance boundary
+                        if (abs($txTs - $jCreatedTs) <= 15) {
+                            if ($ctx === 'start_daily' || $act === 'startdaily') {
+                                $openingTxIds[intval($tx['id'])] = true;
+                            } elseif (in_array(strtolower((string)$tx['type']), ['rep_assignment', 'sale', 'rep_settlement'], true) && !empty($det['orders']) && $amt < 0) {
+                                $openingTxIds[intval($tx['id'])] = true;
+                            }
+                        }
+
+                        // Sum all start_daily payments belonging to this journal's lifecycle window
+                        if (($ctx === 'start_daily' || $act === 'startdaily') && $txTs >= ($jCreatedTs - 15) && $txTs <= $startPayWindowEndTs) {
                             if ($amt > 0) $startPaidCollected += $amt;
                             elseif ($amt < 0) $startPaidToRep += abs($amt);
-                        } elseif (in_array(strtolower((string)$tx['type']), ['rep_assignment', 'sale', 'rep_settlement'], true) && !empty($det['orders']) && $amt < 0) {
-                            $openingTxIds[intval($tx['id'])] = true;
                         }
                     }
 
@@ -22281,7 +22718,7 @@ switch ($module) {
                     }
 
                     // Fallback to journal columns if no start_daily tx was found and journal is still open
-                    if ($startPaidCollected == 0.0 && $startPaidToRep == 0.0 && intval($j['is_closed'] ?? 0) === 0) {
+                    if ($startPaidCollected == 0.0 && $startPaidToRep == 0.0 && !$jClosed) {
                         $pAct = strtolower(trim($j['payment_action'] ?? ''));
                         $pAmt = abs(floatval($j['payment_amount'] ?? 0));
                         if ($pAct === 'collect') $startPaidCollected = $pAmt;
@@ -22307,42 +22744,35 @@ switch ($module) {
                         $txTs = strtotime($tx['transaction_date'] ?? '');
                         if ($txTs < $fromTs || $txTs > $toTs) continue;
                         $det = json_decode($tx['details'] ?? '{}', true) ?: [];
-                        $sub = strtolower($det['subtype'] ?? ($det['type'] ?? ''));
+                        $txTypeLower = strtolower(trim((string)($tx['type'] ?? '')));
+                        $sub = strtolower(trim((string)($det['subtype'] ?? ($det['type'] ?? '')))) . ' ' . $txTypeLower . ' ' . strtolower(trim((string)($det['title'] ?? '')));
                         $amt = abs(floatval($tx['amount'] ?? 0));
-                        if (strpos($sub, 'fine') !== false || strpos($sub, 'penalty') !== false || strpos($sub, 'غرام') !== false) {
+                        if (strpos($sub, 'fine') !== false || strpos($sub, 'penalty') !== false || strpos($sub, 'غرام') !== false || strpos($sub, 'جزاء') !== false) {
                             $fines += $amt;
-                        } elseif (strpos($sub, 'bonus') !== false || strpos($sub, 'incentive') !== false || strpos($sub, 'حافز') !== false) {
+                        } elseif (strpos($sub, 'bonus') !== false || strpos($sub, 'incentive') !== false || strpos($sub, 'حافز') !== false || strpos($sub, 'مكاف') !== false) {
                             $incentives += $amt;
                         }
                     }
                     return [$fines, $incentives];
                 };
 
-                $processedRows = [];
-
+                // ── Build START rows (بدء اليوميات) ──
+                $startRows = [];
                 if ($viewMode === 'rep_summary') {
-                    $repGroups = [];
-                    foreach ($rawJournals as $j) {
-                        $rId = intval($j['rep_id']);
-                        if (!isset($repGroups[$rId])) {
-                            $repGroups[$rId] = [];
-                        }
-                        $repGroups[$rId][] = $j;
+                    $startGroups = [];
+                    foreach ($rawStartJournals as $j) {
+                        $startGroups[intval($j['rep_id'])][] = $j;
                     }
-
                     $seq = 1;
-                    foreach ($repGroups as $rId => $journals) {
+                    foreach ($startGroups as $rId => $journals) {
                         $firstJ = $journals[0];
-                        $lastJ = $journals[count($journals) - 1];
                         $repName = $firstJ['rep_name'];
 
                         $oldOrdersCount = intval($firstJ['opening_orders_count'] ?? 0);
                         $oldPiecesCount = intval($firstJ['opening_pieces_count'] ?? 0);
                         $oldOrdersVal   = floatval($firstJ['old_orders_value'] ?? 0);
 
-                        $lastIsClosed = intval($lastJ['is_closed'] ?? 0) === 1;
-                        $periodCutoff = ($lastIsClosed && !empty($lastJ['closed_at'])) ? $lastJ['closed_at'] : ($end . ' 23:59:59');
-                        $firstMetrics = $computeJournalMetricsFromTx($rId, $firstJ, $periodCutoff);
+                        $firstMetrics = $computeJournalMetricsFromTx($rId, $firstJ, $end . ' 23:59:59');
                         $prevBalance  = $firstMetrics['prev_balance'];
 
                         $newOrdersCount = 0;
@@ -22350,6 +22780,103 @@ switch ($module) {
                         $newOrdersVal   = 0.0;
                         $paidCollected  = 0.0;
                         $paidToRep      = 0.0;
+
+                        foreach ($journals as $j) {
+                            $jMetrics = $computeJournalMetricsFromTx($rId, $j, $end . ' 23:59:59');
+                            $newOrdersCount += intval($j['orders_assigned_count'] ?? 0);
+                            $newPiecesCount += intval($j['pieces_assigned_count'] ?? 0);
+                            $newOrdersVal   += floatval($j['assigned_value'] ?? 0);
+                            $paidCollected  += $jMetrics['start_paid_collected'];
+                            $paidToRep      += $jMetrics['start_paid_to_rep'];
+                        }
+
+                        $totalOrdersCount = $oldOrdersCount + $newOrdersCount;
+                        $totalPiecesCount = $oldPiecesCount + $newPiecesCount;
+                        $totalOrdersVal   = $oldOrdersVal + $newOrdersVal;
+                        $startNetBalance  = $prevBalance - $newOrdersVal + $paidCollected - $paidToRep;
+
+                        $startRows[] = [
+                            'seq'                => $seq++,
+                            'rep_id'             => $rId,
+                            'rep_name'           => $repName,
+                            'session_count'      => count($journals),
+                            'date_display'       => "$start إلى $end",
+                            'old_orders_count'   => $oldOrdersCount,
+                            'old_pieces_count'   => $oldPiecesCount,
+                            'old_orders_value'   => $oldOrdersVal,
+                            'prev_balance'       => $prevBalance,
+                            'new_orders_count'   => $newOrdersCount,
+                            'new_pieces_count'   => $newPiecesCount,
+                            'new_orders_value'   => $newOrdersVal,
+                            'total_orders_count' => $totalOrdersCount,
+                            'total_pieces_count' => $totalPiecesCount,
+                            'total_orders_value' => $totalOrdersVal,
+                            'paid_collected'     => $paidCollected,
+                            'paid_to_rep'        => $paidToRep,
+                            'start_net_balance'  => $startNetBalance,
+                        ];
+                    }
+                } else {
+                    $seq = 1;
+                    foreach ($rawStartJournals as $j) {
+                        $rId = intval($j['rep_id']);
+                        $oldOrdersCount = intval($j['opening_orders_count'] ?? 0);
+                        $oldPiecesCount = intval($j['opening_pieces_count'] ?? 0);
+                        $oldOrdersVal   = floatval($j['old_orders_value'] ?? 0);
+
+                        $newOrdersCount = intval($j['orders_assigned_count'] ?? 0);
+                        $newPiecesCount = intval($j['pieces_assigned_count'] ?? 0);
+                        $newOrdersVal   = floatval($j['assigned_value'] ?? 0);
+
+                        $totalOrdersCount = $oldOrdersCount + $newOrdersCount;
+                        $totalPiecesCount = $oldPiecesCount + $newPiecesCount;
+                        $totalOrdersVal   = $oldOrdersVal + $newOrdersVal;
+
+                        $jMetrics = $computeJournalMetricsFromTx($rId, $j, $end . ' 23:59:59');
+                        $prevBalance   = $jMetrics['prev_balance'];
+                        $paidCollected = $jMetrics['start_paid_collected'];
+                        $paidToRep     = $jMetrics['start_paid_to_rep'];
+                        $startNetBal   = $prevBalance - $newOrdersVal + $paidCollected - $paidToRep;
+
+                        $startRows[] = [
+                            'seq'                => $seq++,
+                            'rep_id'             => $rId,
+                            'rep_name'           => $j['rep_name'],
+                            'journal_id'         => intval($j['id']),
+                            'daily_code'         => $j['daily_code'] ?: ('DLY-' . str_pad($j['id'], 5, '0', STR_PAD_LEFT)),
+                            'journal_date'       => $j['journal_date'],
+                            'closed_at'          => $j['closed_at'] ?? null,
+                            'is_closed'          => intval($j['is_closed'] ?? 0),
+                            'date_display'       => $j['journal_date'],
+                            'old_orders_count'   => $oldOrdersCount,
+                            'old_pieces_count'   => $oldPiecesCount,
+                            'old_orders_value'   => $oldOrdersVal,
+                            'prev_balance'       => $prevBalance,
+                            'new_orders_count'   => $newOrdersCount,
+                            'new_pieces_count'   => $newPiecesCount,
+                            'new_orders_value'   => $newOrdersVal,
+                            'total_orders_count' => $totalOrdersCount,
+                            'total_pieces_count' => $totalPiecesCount,
+                            'total_orders_value' => $totalOrdersVal,
+                            'paid_collected'     => $paidCollected,
+                            'paid_to_rep'        => $paidToRep,
+                            'start_net_balance'  => $startNetBal,
+                        ];
+                    }
+                }
+
+                // ── Build CLOSE rows (إغلاق اليوميات) ──
+                $closeRows = [];
+                if ($viewMode === 'rep_summary') {
+                    $closeGroups = [];
+                    foreach ($rawCloseJournals as $j) {
+                        $closeGroups[intval($j['rep_id'])][] = $j;
+                    }
+                    $seq = 1;
+                    foreach ($closeGroups as $rId => $journals) {
+                        $firstJ = $journals[0];
+                        $lastJ  = $journals[count($journals) - 1];
+                        $repName = $firstJ['rep_name'];
 
                         $deliveredOrders = 0;
                         $deliveredPieces = 0;
@@ -22361,27 +22888,14 @@ switch ($module) {
                         $returnedPieces  = 0;
                         $returnedVal     = 0.0;
                         $interimPayments = 0.0;
+                        $fines           = 0.0;
+                        $incentives      = 0.0;
                         $closeCollected  = 0.0;
                         $closePaid       = 0.0;
 
                         foreach ($journals as $j) {
-                            $jClosed = intval($j['is_closed'] ?? 0) === 1;
-                            $jCutoff = ($jClosed && !empty($j['closed_at'])) ? $j['closed_at'] : ($end . ' 23:59:59');
-                            $jMetrics = $computeJournalMetricsFromTx($rId, $j, $jCutoff);
-
-                            $newOrdersCount += intval($j['orders_assigned_count'] ?? 0);
-                            $newPiecesCount += intval($j['pieces_assigned_count'] ?? 0);
-                            $newOrdersVal   += floatval($j['assigned_value'] ?? 0);
-
-                            $paidCollected += $jMetrics['start_paid_collected'];
-                            $paidToRep     += $jMetrics['start_paid_to_rep'];
-
-                            $pAct = strtolower(trim($j['payment_action'] ?? ''));
-                            $pAmt = abs(floatval($j['payment_amount'] ?? 0));
-                            if ($jClosed) {
-                                if ($pAct === 'collect') $closeCollected += $pAmt;
-                                elseif ($pAct === 'pay') $closePaid += $pAmt;
-                            }
+                            $jCreatedAt = !empty($j['created_at']) ? $j['created_at'] : ($j['journal_date'] . ' 00:00:00');
+                            $jCutoff = !empty($j['closed_at']) ? $j['closed_at'] : ($j['journal_date'] . ' 23:59:59');
 
                             $deliveredOrders += intval($j['orders_delivered_count'] ?? 0);
                             $deliveredPieces += intval($j['pieces_delivered'] ?? 0);
@@ -22396,41 +22910,29 @@ switch ($module) {
                             $returnedVal     += floatval($j['returned_value'] ?? 0);
 
                             $interimPayments += floatval($j['interim_payment_amount'] ?? 0);
+
+                            list($jFines, $jIncentives) = $computeFinesIncentivesInWindow($rId, $jCreatedAt, $jCutoff);
+                            $fines      += $jFines;
+                            $incentives += $jIncentives;
+
+                            $pAct = strtolower(trim($j['payment_action'] ?? ''));
+                            $pAmt = abs(floatval($j['payment_amount'] ?? 0));
+                            if ($pAct === 'collect') $closeCollected += $pAmt;
+                            elseif ($pAct === 'pay') $closePaid += $pAmt;
                         }
 
-                        $totalOrdersCount = $oldOrdersCount + $newOrdersCount;
-                        $totalPiecesCount = $oldPiecesCount + $newPiecesCount;
-                        $totalOrdersVal   = $oldOrdersVal + $newOrdersVal;
-
-                        $startNetBalance = $prevBalance - $newOrdersVal + $paidCollected - $paidToRep;
-
-                        list($fines, $incentives) = $computeFinesIncentivesInWindow($rId, $start . ' 00:00:00', $end . ' 23:59:59');
-
-                        $finalClosingBal = $firstMetrics['bal_at_cutoff'];
+                        $lastCutoff = !empty($lastJ['closed_at']) ? $lastJ['closed_at'] : ($lastJ['journal_date'] . ' 23:59:59');
+                        $lastMetrics = $computeJournalMetricsFromTx($rId, $lastJ, $lastCutoff);
+                        $finalClosingBal = $lastMetrics['bal_at_cutoff'];
                         $balBeforeClose  = $finalClosingBal - $closeCollected + $closePaid;
                         $beforeReturns   = max(0.0, $returnedVal + $interimPayments - $balBeforeClose);
 
-                        $processedRows[] = [
+                        $closeRows[] = [
                             'seq'                     => $seq++,
                             'rep_id'                  => $rId,
                             'rep_name'                => $repName,
                             'session_count'           => count($journals),
                             'date_display'            => "$start إلى $end",
-                            // بدء يوميات
-                            'old_orders_count'        => $oldOrdersCount,
-                            'old_pieces_count'        => $oldPiecesCount,
-                            'old_orders_value'        => $oldOrdersVal,
-                            'prev_balance'            => $prevBalance,
-                            'new_orders_count'        => $newOrdersCount,
-                            'new_pieces_count'        => $newPiecesCount,
-                            'new_orders_value'        => $newOrdersVal,
-                            'total_orders_count'      => $totalOrdersCount,
-                            'total_pieces_count'      => $totalPiecesCount,
-                            'total_orders_value'      => $totalOrdersVal,
-                            'paid_collected'          => $paidCollected,
-                            'paid_to_rep'             => $paidToRep,
-                            'start_net_balance'       => $startNetBalance,
-                            // إغلاق اليوميات
                             'delivered_orders_count'  => $deliveredOrders,
                             'delivered_pieces'        => $deliveredPieces,
                             'delivered_value'         => $deliveredVal,
@@ -22451,30 +22953,10 @@ switch ($module) {
                     }
                 } else {
                     $seq = 1;
-                    foreach ($rawJournals as $j) {
+                    foreach ($rawCloseJournals as $j) {
                         $rId = intval($j['rep_id']);
-                        $repName = $j['rep_name'];
-
-                        $oldOrdersCount = intval($j['opening_orders_count'] ?? 0);
-                        $oldPiecesCount = intval($j['opening_pieces_count'] ?? 0);
-                        $oldOrdersVal   = floatval($j['old_orders_value'] ?? 0);
-
-                        $newOrdersCount = intval($j['orders_assigned_count'] ?? 0);
-                        $newPiecesCount = intval($j['pieces_assigned_count'] ?? 0);
-                        $newOrdersVal   = floatval($j['assigned_value'] ?? 0);
-
-                        $totalOrdersCount = intval($j['total_orders_count'] ?? ($oldOrdersCount + $newOrdersCount));
-                        $totalPiecesCount = intval($j['total_pieces_count'] ?? ($oldPiecesCount + $newPiecesCount));
-                        $totalOrdersVal   = floatval($j['total_orders_value'] ?? ($oldOrdersVal + $newOrdersVal));
-
-                        $jClosed = intval($j['is_closed'] ?? 0) === 1;
-                        $jCutoff = ($jClosed && !empty($j['closed_at'])) ? $j['closed_at'] : ($end . ' 23:59:59');
+                        $jCutoff = !empty($j['closed_at']) ? $j['closed_at'] : ($j['journal_date'] . ' 23:59:59');
                         $jMetrics = $computeJournalMetricsFromTx($rId, $j, $jCutoff);
-
-                        $prevBalance   = $jMetrics['prev_balance'];
-                        $paidCollected = $jMetrics['start_paid_collected'];
-                        $paidToRep     = $jMetrics['start_paid_to_rep'];
-                        $startNetBal   = $prevBalance - $newOrdersVal + $paidCollected - $paidToRep;
 
                         $deliveredOrders = intval($j['orders_delivered_count'] ?? 0);
                         $deliveredPieces = intval($j['pieces_delivered'] ?? 0);
@@ -22494,37 +22976,23 @@ switch ($module) {
 
                         $pAct = strtolower(trim($j['payment_action'] ?? ''));
                         $pAmt = abs(floatval($j['payment_amount'] ?? 0));
-                        $closeCollected = ($jClosed && $pAct === 'collect') ? $pAmt : 0.0;
-                        $closePaid = ($jClosed && $pAct === 'pay') ? $pAmt : 0.0;
+                        $closeCollected = ($pAct === 'collect') ? $pAmt : 0.0;
+                        $closePaid      = ($pAct === 'pay') ? $pAmt : 0.0;
 
                         $finalClosingBal = $jMetrics['bal_at_cutoff'];
                         $balBeforeClose  = $finalClosingBal - $closeCollected + $closePaid;
                         $beforeReturns   = max(0.0, $returnedVal + $interimPayments - $balBeforeClose);
 
-                        $processedRows[] = [
+                        $closeRows[] = [
                             'seq'                     => $seq++,
                             'rep_id'                  => $rId,
-                            'rep_name'                => $repName,
+                            'rep_name'                => $j['rep_name'],
                             'journal_id'              => intval($j['id']),
                             'daily_code'              => $j['daily_code'] ?: ('DLY-' . str_pad($j['id'], 5, '0', STR_PAD_LEFT)),
                             'journal_date'            => $j['journal_date'],
-                            'is_closed'               => intval($j['is_closed'] ?? 0),
-                            'date_display'            => $j['journal_date'],
-                            // بدء يوميات
-                            'old_orders_count'        => $oldOrdersCount,
-                            'old_pieces_count'        => $oldPiecesCount,
-                            'old_orders_value'        => $oldOrdersVal,
-                            'prev_balance'            => $prevBalance,
-                            'new_orders_count'        => $newOrdersCount,
-                            'new_pieces_count'        => $newPiecesCount,
-                            'new_orders_value'        => $newOrdersVal,
-                            'total_orders_count'      => $totalOrdersCount,
-                            'total_pieces_count'      => $totalPiecesCount,
-                            'total_orders_value'      => $totalOrdersVal,
-                            'paid_collected'          => $paidCollected,
-                            'paid_to_rep'             => $paidToRep,
-                            'start_net_balance'       => $startNetBal,
-                            // إغلاق اليوميات
+                            'closed_at'               => $j['closed_at'] ?? null,
+                            'is_closed'               => 1,
+                            'date_display'            => !empty($j['closed_at']) ? substr($j['closed_at'], 0, 10) : $j['journal_date'],
                             'delivered_orders_count'  => $deliveredOrders,
                             'delivered_pieces'        => $deliveredPieces,
                             'delivered_value'         => $deliveredVal,
@@ -22545,49 +23013,58 @@ switch ($module) {
                     }
                 }
 
-                $totals = [
-                    'old_orders_count'        => array_sum(array_column($processedRows, 'old_orders_count')),
-                    'old_pieces_count'        => array_sum(array_column($processedRows, 'old_pieces_count')),
-                    'old_orders_value'        => array_sum(array_column($processedRows, 'old_orders_value')),
-                    'prev_balance'            => array_sum(array_column($processedRows, 'prev_balance')),
-                    'new_orders_count'        => array_sum(array_column($processedRows, 'new_orders_count')),
-                    'new_pieces_count'        => array_sum(array_column($processedRows, 'new_pieces_count')),
-                    'new_orders_value'        => array_sum(array_column($processedRows, 'new_orders_value')),
-                    'total_orders_count'      => array_sum(array_column($processedRows, 'total_orders_count')),
-                    'total_pieces_count'      => array_sum(array_column($processedRows, 'total_pieces_count')),
-                    'total_orders_value'      => array_sum(array_column($processedRows, 'total_orders_value')),
-                    'paid_collected'          => array_sum(array_column($processedRows, 'paid_collected')),
-                    'paid_to_rep'             => array_sum(array_column($processedRows, 'paid_to_rep')),
-                    'start_net_balance'       => array_sum(array_column($processedRows, 'start_net_balance')),
-                    'delivered_orders_count'  => array_sum(array_column($processedRows, 'delivered_orders_count')),
-                    'delivered_pieces'        => array_sum(array_column($processedRows, 'delivered_pieces')),
-                    'delivered_value'         => array_sum(array_column($processedRows, 'delivered_value')),
-                    'postponed_orders_count'  => array_sum(array_column($processedRows, 'postponed_orders_count')),
-                    'postponed_pieces'        => array_sum(array_column($processedRows, 'postponed_pieces')),
-                    'postponed_value'         => array_sum(array_column($processedRows, 'postponed_value')),
-                    'returned_orders_count'   => array_sum(array_column($processedRows, 'returned_orders_count')),
-                    'returned_pieces'         => array_sum(array_column($processedRows, 'returned_pieces')),
-                    'returned_value'          => array_sum(array_column($processedRows, 'returned_value')),
-                    'balance_before_returns'  => array_sum(array_column($processedRows, 'balance_before_returns')),
-                    'interim_payments'        => array_sum(array_column($processedRows, 'interim_payments')),
-                    'fines'                   => array_sum(array_column($processedRows, 'fines')),
-                    'incentives'              => array_sum(array_column($processedRows, 'incentives')),
-                    'close_collected'         => array_sum(array_column($processedRows, 'close_collected')),
-                    'close_paid'              => array_sum(array_column($processedRows, 'close_paid')),
-                    'final_closing_balance'   => array_sum(array_column($processedRows, 'final_closing_balance')),
+                $startTotals = [
+                    'old_orders_count'   => array_sum(array_column($startRows, 'old_orders_count')),
+                    'old_pieces_count'   => array_sum(array_column($startRows, 'old_pieces_count')),
+                    'old_orders_value'   => array_sum(array_column($startRows, 'old_orders_value')),
+                    'prev_balance'       => array_sum(array_column($startRows, 'prev_balance')),
+                    'new_orders_count'   => array_sum(array_column($startRows, 'new_orders_count')),
+                    'new_pieces_count'   => array_sum(array_column($startRows, 'new_pieces_count')),
+                    'new_orders_value'   => array_sum(array_column($startRows, 'new_orders_value')),
+                    'total_orders_count' => array_sum(array_column($startRows, 'total_orders_count')),
+                    'total_pieces_count' => array_sum(array_column($startRows, 'total_pieces_count')),
+                    'total_orders_value' => array_sum(array_column($startRows, 'total_orders_value')),
+                    'paid_collected'     => array_sum(array_column($startRows, 'paid_collected')),
+                    'paid_to_rep'        => array_sum(array_column($startRows, 'paid_to_rep')),
+                    'start_net_balance'  => array_sum(array_column($startRows, 'start_net_balance')),
+                ];
+
+                $closeTotals = [
+                    'delivered_orders_count' => array_sum(array_column($closeRows, 'delivered_orders_count')),
+                    'delivered_pieces'       => array_sum(array_column($closeRows, 'delivered_pieces')),
+                    'delivered_value'        => array_sum(array_column($closeRows, 'delivered_value')),
+                    'postponed_orders_count' => array_sum(array_column($closeRows, 'postponed_orders_count')),
+                    'postponed_pieces'       => array_sum(array_column($closeRows, 'postponed_pieces')),
+                    'postponed_value'        => array_sum(array_column($closeRows, 'postponed_value')),
+                    'returned_orders_count'  => array_sum(array_column($closeRows, 'returned_orders_count')),
+                    'returned_pieces'        => array_sum(array_column($closeRows, 'returned_pieces')),
+                    'returned_value'         => array_sum(array_column($closeRows, 'returned_value')),
+                    'balance_before_returns' => array_sum(array_column($closeRows, 'balance_before_returns')),
+                    'interim_payments'       => array_sum(array_column($closeRows, 'interim_payments')),
+                    'fines'                  => array_sum(array_column($closeRows, 'fines')),
+                    'incentives'             => array_sum(array_column($closeRows, 'incentives')),
+                    'close_collected'        => array_sum(array_column($closeRows, 'close_collected')),
+                    'close_paid'             => array_sum(array_column($closeRows, 'close_paid')),
+                    'final_closing_balance'  => array_sum(array_column($closeRows, 'final_closing_balance')),
                 ];
 
                 echo json_encode([
                     'success' => true,
                     'data' => [
-                        'rows' => $processedRows,
-                        'totals' => $totals,
+                        'start_rows'   => $startRows,
+                        'start_totals' => $startTotals,
+                        'close_rows'   => $closeRows,
+                        'close_totals' => $closeTotals,
+                        'rows'         => $startRows,
+                        'totals'       => array_merge($startTotals, $closeTotals),
                         'meta' => [
-                            'start_date' => $start,
-                            'end_date' => $end,
-                            'rep_id' => $repId,
-                            'view_mode' => $viewMode,
-                            'count' => count($processedRows)
+                            'start_date'  => $start,
+                            'end_date'    => $end,
+                            'rep_id'      => $repId,
+                            'view_mode'   => $viewMode,
+                            'start_count' => count($startRows),
+                            'close_count' => count($closeRows),
+                            'count'       => count($startRows) + count($closeRows),
                         ]
                     ]
                 ], JSON_UNESCAPED_UNICODE);

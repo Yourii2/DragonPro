@@ -187,7 +187,7 @@ export const MENU_ITEMS = [
     slug: 'reports',
     subItems: [
       { label: 'الأرباح والخسائر', slug: 'accounting' },
-      { label: 'الأرباح والخسائر الجديد', slug: 'new-profit-loss' },
+      { label: 'الميزانية ورأس المال', slug: 'new-profit-loss' },
       { label: 'المبيعات', slug: 'sales' },
       { label: 'ملخص الفترة', slug: 'totals' },
       { label: 'تقرير اليوميات', slug: 'new-period-summary' },
@@ -220,7 +220,8 @@ export const MENU_ITEMS = [
       { label: 'الجداول', slug: 'schedules' },
       { label: 'العطلات', slug: 'holidays' },
       { label: 'السجلات', slug: 'logs' },
-      { label: 'الملخص', slug: 'summary' }
+      { label: 'الملخص', slug: 'summary' },
+      { label: 'رواتب الموظفين', slug: 'salaries' }
     ]
   },
   {

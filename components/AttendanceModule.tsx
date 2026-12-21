@@ -1,9 +1,10 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
-import { CalendarDays, Fingerprint, Plus, RefreshCw, Save, Upload, Wifi, WifiOff, Users, UserPlus, Trash2, Send, ChevronDown, ChevronUp, AlertCircle, CheckCircle, Edit, ShieldCheck, X } from 'lucide-react';
+import { CalendarDays, Fingerprint, Plus, RefreshCw, Save, Upload, Wifi, WifiOff, Users, UserPlus, Trash2, Send, ChevronDown, ChevronUp, AlertCircle, CheckCircle, Edit, ShieldCheck, X, Coins, Printer, FileSpreadsheet } from 'lucide-react';
+import * as ExcelJS from 'exceljs';
 import Swal from 'sweetalert2';
 import { API_BASE_PATH } from '../services/apiConfig';
 import CustomSelect from './CustomSelect';
-import { formatLocalDate } from '../services/dateUtils';
+import { formatLocalDate, getFirstDayOfMonth } from '../services/dateUtils';
 
 const dayOptions = [
   { value: 0, label: 'الأحد' },
@@ -15,7 +16,7 @@ const dayOptions = [
   { value: 6, label: 'السبت' }
 ];
 
-type AttendanceTab = 'devices' | 'hikvision' | 'shifts' | 'schedules' | 'holidays' | 'logs' | 'summary';
+type AttendanceTab = 'devices' | 'hikvision' | 'shifts' | 'schedules' | 'holidays' | 'logs' | 'summary' | 'salaries';
 
 interface AttendanceModuleProps {
   initialTab?: AttendanceTab | string;
@@ -76,6 +77,7 @@ const AttendanceModule: React.FC<AttendanceModuleProps> = ({ initialTab }) => {
   const [pullForm, setPullForm] = useState({ device_id: '', start_date: '', end_date: '' });
   const [pullLoading, setPullLoading] = useState(false);
 
+  const [editingShiftId, setEditingShiftId] = useState<number | null>(null);
   const [shiftForm, setShiftForm] = useState({
     name: '',
     start_time: '09:00',
@@ -101,8 +103,13 @@ const AttendanceModule: React.FC<AttendanceModuleProps> = ({ initialTab }) => {
 
   const [holidayForm, setHolidayForm] = useState({ name: '', holiday_date: '', is_paid: true });
 
-  const [logRange, setLogRange] = useState({ start_date: '', end_date: '' });
-  const [summaryRange, setSummaryRange] = useState({ start_date: '', end_date: '' });
+  const [logRange, setLogRange] = useState({ start_date: getFirstDayOfMonth(), end_date: formatLocalDate() });
+  const [summaryRange, setSummaryRange] = useState({ start_date: getFirstDayOfMonth(), end_date: formatLocalDate() });
+  const [salaryMonth, setSalaryMonth] = useState(formatLocalDate().slice(0, 7));
+  const [salaryRange, setSalaryRange] = useState({ start_date: getFirstDayOfMonth(), end_date: formatLocalDate() });
+  const [salaryRows, setSalaryRows] = useState<any[]>([]);
+  const [salaryTotals, setSalaryTotals] = useState<any>({});
+  const [salaryLoading, setSalaryLoading] = useState(false);
   const [importDeviceId, setImportDeviceId] = useState('');
   const [scanConfig, setScanConfig] = useState({
     network: '192.168.1',
@@ -227,7 +234,7 @@ const AttendanceModule: React.FC<AttendanceModuleProps> = ({ initialTab }) => {
   }, [devices]);
 
   useEffect(() => {
-    const allowed: AttendanceTab[] = ['devices', 'hikvision', 'shifts', 'schedules', 'holidays', 'logs', 'summary'];
+    const allowed: AttendanceTab[] = ['devices', 'hikvision', 'shifts', 'schedules', 'holidays', 'logs', 'summary', 'salaries'];
     if (initialTab && allowed.includes(initialTab as AttendanceTab)) {
       setActiveTab(initialTab as AttendanceTab);
     }
@@ -320,6 +327,204 @@ const AttendanceModule: React.FC<AttendanceModuleProps> = ({ initialTab }) => {
     } catch (error) {
       Swal.fire('خطأ', 'تعذر تحميل الملخص.', 'error');
     }
+  };
+
+  const handleSalaryMonthChange = (ym: string) => {
+    setSalaryMonth(ym);
+    if (/^\d{4}-\d{2}$/.test(ym)) {
+      const [y, m] = ym.split('-').map(Number);
+      const lastDay = new Date(y, m, 0).getDate();
+      setSalaryRange({
+        start_date: `${ym}-01`,
+        end_date: `${ym}-${String(lastDay).padStart(2, '0')}`
+      });
+    }
+  };
+
+  const fetchEmployeeSalaries = async (autoGenerate = true) => {
+    if (!salaryRange.start_date || !salaryRange.end_date) {
+      Swal.fire('تنبيه', 'يرجى تحديد الفترة أولاً.', 'warning');
+      return;
+    }
+    setSalaryLoading(true);
+    try {
+      const url = `${API_BASE_PATH}/api.php?module=attendance_summary&action=getEmployeeSalaries&start_date=${salaryRange.start_date}&end_date=${salaryRange.end_date}&auto_generate=${autoGenerate ? '1' : '0'}`;
+      const res = await fetch(url);
+      const data = await res.json();
+      if (data && data.success && data.data) {
+        setSalaryRows(data.data.rows || []);
+        setSalaryTotals(data.data.totals || {});
+      } else {
+        setSalaryRows([]);
+        setSalaryTotals({});
+        Swal.fire('تنبيه', data?.message || 'تعذر تحميل رواتب الموظفين.', 'info');
+      }
+    } catch (e) {
+      Swal.fire('خطأ', 'تعذر الاتصال بالخادم أثناء حساب الرواتب.', 'error');
+    } finally {
+      setSalaryLoading(false);
+    }
+  };
+
+  useEffect(() => {
+    if (activeTab === 'salaries') {
+      fetchEmployeeSalaries(true);
+    }
+  }, [activeTab]);
+
+  const exportSalariesExcel = async () => {
+    if (!salaryRows.length) {
+      Swal.fire('تنبيه', 'لا توجد بيانات رواتب لتصديرها.', 'info');
+      return;
+    }
+    try {
+      const wb = new ExcelJS.Workbook();
+      const ws = wb.addWorksheet('رواتب الموظفين', { views: [{ rightToLeft: true }] });
+      ws.columns = [
+        { header: 'م', key: 'seq', width: 6 },
+        { header: 'اسم الموظف', key: 'employee_name', width: 24 },
+        { header: 'الوظيفة', key: 'job_title', width: 16 },
+        { header: 'كود البصمة', key: 'device_codes', width: 20 },
+        { header: 'الوردية', key: 'shift_name', width: 16 },
+        { header: 'الراتب الأساسي', key: 'base_salary', width: 15 },
+        { header: 'أيام الحضور', key: 'present_days', width: 12 },
+        { header: 'أيام الغياب', key: 'absent_days', width: 12 },
+        { header: 'دقائق التأخير', key: 'late_minutes', width: 13 },
+        { header: 'ساعات الإضافي', key: 'overtime_hours', width: 13 },
+        { header: 'إجمالي الخصم', key: 'total_deductions', width: 15 },
+        { header: 'أسباب الخصم', key: 'deduction_reasons', width: 35 },
+        { header: 'إجمالي الزيادة', key: 'total_additions', width: 15 },
+        { header: 'أسباب الزيادة', key: 'addition_reasons', width: 35 },
+        { header: 'صافي الراتب المستحق', key: 'net_salary', width: 18 },
+      ];
+      ws.getRow(1).font = { bold: true };
+      salaryRows.forEach((r: any) => {
+        ws.addRow({
+          seq: r.seq,
+          employee_name: r.employee_name,
+          job_title: r.job_title,
+          device_codes: r.device_codes,
+          shift_name: r.shift_name,
+          base_salary: r.base_salary,
+          present_days: r.present_days,
+          absent_days: r.absent_days,
+          late_minutes: r.late_minutes,
+          overtime_hours: r.overtime_hours,
+          total_deductions: r.total_deductions,
+          deduction_reasons: (r.deduction_items || []).map((d: any) => `${d.reason}: ${d.amount} ج.م`).join(' | ') || '—',
+          total_additions: r.total_additions,
+          addition_reasons: (r.addition_items || []).map((a: any) => `${a.reason}: ${a.amount} ج.م`).join(' | ') || '—',
+          net_salary: r.net_salary,
+        });
+      });
+      const totRow = ws.addRow({
+        seq: '',
+        employee_name: 'الإجمالي العام',
+        base_salary: salaryTotals.base_salary || 0,
+        present_days: salaryTotals.present_days || 0,
+        absent_days: salaryTotals.absent_days || 0,
+        late_minutes: salaryTotals.late_minutes || 0,
+        overtime_hours: Number(((salaryTotals.overtime_minutes || 0) / 60).toFixed(2)),
+        total_deductions: salaryTotals.total_deductions || 0,
+        total_additions: salaryTotals.total_additions || 0,
+        net_salary: salaryTotals.net_salary || 0,
+      });
+      totRow.font = { bold: true };
+      const buf = await wb.xlsx.writeBuffer();
+      const blob = new Blob([buf], { type: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet' });
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement('a');
+      a.href = url;
+      a.download = `رواتب_الموظفين_${salaryRange.start_date}_إلى_${salaryRange.end_date}.xlsx`;
+      document.body.appendChild(a);
+      a.click();
+      document.body.removeChild(a);
+      URL.revokeObjectURL(url);
+    } catch (e) {
+      Swal.fire('خطأ', 'تعذر تصدير ملف الإكسيل.', 'error');
+    }
+  };
+
+  const resetShiftForm = () => {
+    setEditingShiftId(null);
+    setShiftForm({
+      name: '',
+      start_time: '09:00',
+      end_time: '17:00',
+      break_minutes: '0',
+      grace_in_minutes: '0',
+      grace_out_minutes: '0',
+      late_penalty_per_minute: '0',
+      early_leave_penalty_per_minute: '0',
+      absence_penalty_per_day: '0',
+      overtime_rate_per_hour: '0',
+      is_night_shift: false,
+      weekly_off_days: []
+    });
+  };
+
+  const startEditShift = (s: any) => {
+    setEditingShiftId(Number(s.id));
+    const offArr = String(s.weekly_off_days || '')
+      .split(',')
+      .filter(v => v.trim() !== '')
+      .map(v => Number(v))
+      .filter(n => !isNaN(n));
+    setShiftForm({
+      name: s.name || '',
+      start_time: String(s.start_time || '09:00').slice(0, 5),
+      end_time: String(s.end_time || '17:00').slice(0, 5),
+      break_minutes: String(s.break_minutes ?? 0),
+      grace_in_minutes: String(s.grace_in_minutes ?? 0),
+      grace_out_minutes: String(s.grace_out_minutes ?? 0),
+      late_penalty_per_minute: String(s.late_penalty_per_minute ?? 0),
+      early_leave_penalty_per_minute: String(s.early_leave_penalty_per_minute ?? 0),
+      absence_penalty_per_day: String(s.absence_penalty_per_day ?? 0),
+      overtime_rate_per_hour: String(s.overtime_rate_per_hour ?? 0),
+      is_night_shift: Number(s.is_night_shift) === 1,
+      weekly_off_days: offArr
+    });
+  };
+
+  const deleteShift = async (id: number) => {
+    const c = await Swal.fire({ title: 'حذف الوردية', text: 'هل أنت متأكد من حذف هذه الوردية؟', icon: 'warning', showCancelButton: true, confirmButtonText: 'نعم، احذف', cancelButtonText: 'إلغاء' });
+    if (!c.isConfirmed) return;
+    await handleCreate(`${API_BASE_PATH}/api.php?module=attendance_shifts&action=delete`, { id }, () => {
+      Swal.fire('تم', 'تم حذف الوردية.', 'success');
+      if (editingShiftId === id) resetShiftForm();
+      fetchAll();
+    });
+  };
+
+  const deleteSchedule = async (id: number) => {
+    await handleCreate(`${API_BASE_PATH}/api.php?module=attendance_schedules&action=delete`, { id }, () => {
+      fetchAll();
+    });
+  };
+
+  const assignScheduleAllWorkDays = async () => {
+    if (!scheduleForm.employee_id || !scheduleForm.shift_id) {
+      Swal.fire('تنبيه', 'يرجى اختيار الموظف والوردية أولاً.', 'warning');
+      return;
+    }
+    const sh = shifts.find((s: any) => Number(s.id) === Number(scheduleForm.shift_id));
+    const offDays = String(sh?.weekly_off_days || '').split(',').filter(v => v.trim() !== '').map(Number);
+    const workDays = [0, 1, 2, 3, 4, 5, 6].filter(d => !offDays.includes(d));
+    for (const d of workDays) {
+      await fetch(`${API_BASE_PATH}/api.php?module=attendance_schedules&action=create`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          employee_id: Number(scheduleForm.employee_id),
+          shift_id: Number(scheduleForm.shift_id),
+          day_of_week: d,
+          valid_from: scheduleForm.valid_from || null,
+          valid_to: scheduleForm.valid_to || null
+        })
+      });
+    }
+    Swal.fire('تم', `تم ربط الموظف بالوردية على جميع أيام العمل (${workDays.length} أيام).`, 'success');
+    fetchAll();
   };
 
   const handleScanNetwork = async () => {
@@ -905,14 +1110,19 @@ const AttendanceModule: React.FC<AttendanceModuleProps> = ({ initialTab }) => {
           { key: 'schedules',  label: 'الجداول' },
           { key: 'holidays',   label: 'العطلات' },
           { key: 'logs',       label: 'السجلات' },
-          { key: 'summary',    label: 'الملخص' }
+          { key: 'summary',    label: 'الملخص' },
+          { key: 'salaries',   label: '💰 رواتب الموظفين' }
         ].map(tab => (
           <button
             key={tab.key}
             onClick={() => setActiveTab(tab.key as any)}
             className={`px-4 py-2 rounded-xl text-xs font-black transition-all ${
               activeTab === tab.key
-                ? tab.key === 'hikvision' ? 'bg-blue-600 text-white' : 'bg-accent text-white'
+                ? tab.key === 'hikvision'
+                  ? 'bg-blue-600 text-white'
+                  : tab.key === 'salaries'
+                    ? 'bg-emerald-600 text-white shadow-md'
+                    : 'bg-accent text-white'
                 : 'bg-slate-100 text-slate-600'
             }`}
           >
@@ -1719,47 +1929,52 @@ const AttendanceModule: React.FC<AttendanceModuleProps> = ({ initialTab }) => {
 
         <div className="grid grid-cols-1 lg:grid-cols-2 gap-6">
           <div className="p-6 rounded-3xl border border-card shadow-sm card" style={{ backgroundColor: 'var(--card-bg)', color: 'var(--text)' }}>
-            <h3 className="font-black mb-4">إضافة وردية</h3>
+            <div className="flex items-center justify-between mb-4">
+              <h3 className="font-black">{editingShiftId ? 'تعديل وردية' : 'إضافة وردية'}</h3>
+              {editingShiftId && (
+                <button type="button" onClick={resetShiftForm} className="text-xs px-3 py-1 rounded-xl bg-slate-100 hover:bg-slate-200 text-slate-600 font-bold">إلغاء التعديل</button>
+              )}
+            </div>
             <div className="grid grid-cols-2 gap-3 text-xs">
               <div className="space-y-1">
                 <label className="text-[11px] text-muted">اسم الوردية</label>
-                <input className="bg-slate-50 dark:bg-slate-900 rounded-xl px-3 py-2" placeholder="اسم الوردية" value={shiftForm.name} onChange={e => setShiftForm({ ...shiftForm, name: e.target.value })} />
+                <input className="bg-slate-50 dark:bg-slate-900 rounded-xl px-3 py-2 w-full" placeholder="اسم الوردية" value={shiftForm.name} onChange={e => setShiftForm({ ...shiftForm, name: e.target.value })} />
               </div>
               <div className="space-y-1">
                 <label className="text-[11px] text-muted">وقت البداية</label>
-                <input type="time" className="bg-slate-50 dark:bg-slate-900 rounded-xl px-3 py-2" value={shiftForm.start_time} onChange={e => setShiftForm({ ...shiftForm, start_time: e.target.value })} />
+                <input type="time" className="bg-slate-50 dark:bg-slate-900 rounded-xl px-3 py-2 w-full" value={shiftForm.start_time} onChange={e => setShiftForm({ ...shiftForm, start_time: e.target.value })} />
               </div>
               <div className="space-y-1">
                 <label className="text-[11px] text-muted">وقت النهاية</label>
-                <input type="time" className="bg-slate-50 dark:bg-slate-900 rounded-xl px-3 py-2" value={shiftForm.end_time} onChange={e => setShiftForm({ ...shiftForm, end_time: e.target.value })} />
+                <input type="time" className="bg-slate-50 dark:bg-slate-900 rounded-xl px-3 py-2 w-full" value={shiftForm.end_time} onChange={e => setShiftForm({ ...shiftForm, end_time: e.target.value })} />
               </div>
               <div className="space-y-1">
                 <label className="text-[11px] text-muted">فترة الراحة (دقائق)</label>
-                <input className="bg-slate-50 dark:bg-slate-900 rounded-xl px-3 py-2" placeholder="0" value={shiftForm.break_minutes} onChange={e => setShiftForm({ ...shiftForm, break_minutes: e.target.value })} />
+                <input className="bg-slate-50 dark:bg-slate-900 rounded-xl px-3 py-2 w-full" placeholder="0" value={shiftForm.break_minutes} onChange={e => setShiftForm({ ...shiftForm, break_minutes: e.target.value })} />
               </div>
               <div className="space-y-1">
-                <label className="text-[11px] text-muted">سماح الدخول</label>
-                <input className="bg-slate-50 dark:bg-slate-900 rounded-xl px-3 py-2" placeholder="0" value={shiftForm.grace_in_minutes} onChange={e => setShiftForm({ ...shiftForm, grace_in_minutes: e.target.value })} />
+                <label className="text-[11px] text-muted">سماح الدخول (دقائق)</label>
+                <input className="bg-slate-50 dark:bg-slate-900 rounded-xl px-3 py-2 w-full" placeholder="0" value={shiftForm.grace_in_minutes} onChange={e => setShiftForm({ ...shiftForm, grace_in_minutes: e.target.value })} />
               </div>
               <div className="space-y-1">
-                <label className="text-[11px] text-muted">سماح الخروج</label>
-                <input className="bg-slate-50 dark:bg-slate-900 rounded-xl px-3 py-2" placeholder="0" value={shiftForm.grace_out_minutes} onChange={e => setShiftForm({ ...shiftForm, grace_out_minutes: e.target.value })} />
+                <label className="text-[11px] text-muted">سماح الخروج (دقائق)</label>
+                <input className="bg-slate-50 dark:bg-slate-900 rounded-xl px-3 py-2 w-full" placeholder="0" value={shiftForm.grace_out_minutes} onChange={e => setShiftForm({ ...shiftForm, grace_out_minutes: e.target.value })} />
               </div>
               <div className="space-y-1">
-                <label className="text-[11px] text-muted">خصم التأخير / دقيقة</label>
-                <input className="bg-slate-50 dark:bg-slate-900 rounded-xl px-3 py-2" placeholder="0" value={shiftForm.late_penalty_per_minute} onChange={e => setShiftForm({ ...shiftForm, late_penalty_per_minute: e.target.value })} />
+                <label className="text-[11px] text-muted">خصم التأخير / دقيقة (ج.م)</label>
+                <input type="number" step="0.01" className="bg-slate-50 dark:bg-slate-900 rounded-xl px-3 py-2 w-full" placeholder="0" value={shiftForm.late_penalty_per_minute} onChange={e => setShiftForm({ ...shiftForm, late_penalty_per_minute: e.target.value })} />
               </div>
               <div className="space-y-1">
-                <label className="text-[11px] text-muted">خصم خروج مبكر / دقيقة</label>
-                <input className="bg-slate-50 dark:bg-slate-900 rounded-xl px-3 py-2" placeholder="0" value={shiftForm.early_leave_penalty_per_minute} onChange={e => setShiftForm({ ...shiftForm, early_leave_penalty_per_minute: e.target.value })} />
+                <label className="text-[11px] text-muted">خصم خروج مبكر / دقيقة (ج.م)</label>
+                <input type="number" step="0.01" className="bg-slate-50 dark:bg-slate-900 rounded-xl px-3 py-2 w-full" placeholder="0" value={shiftForm.early_leave_penalty_per_minute} onChange={e => setShiftForm({ ...shiftForm, early_leave_penalty_per_minute: e.target.value })} />
               </div>
               <div className="space-y-1">
-                <label className="text-[11px] text-muted">خصم الغياب / يوم</label>
-                <input className="bg-slate-50 dark:bg-slate-900 rounded-xl px-3 py-2" placeholder="0" value={shiftForm.absence_penalty_per_day} onChange={e => setShiftForm({ ...shiftForm, absence_penalty_per_day: e.target.value })} />
+                <label className="text-[11px] text-muted">خصم الغياب / يوم (ج.م)</label>
+                <input type="number" step="0.01" className="bg-slate-50 dark:bg-slate-900 rounded-xl px-3 py-2 w-full" placeholder="0" value={shiftForm.absence_penalty_per_day} onChange={e => setShiftForm({ ...shiftForm, absence_penalty_per_day: e.target.value })} />
               </div>
               <div className="space-y-1">
-                <label className="text-[11px] text-muted">سعر الإضافي / ساعة</label>
-                <input className="bg-slate-50 dark:bg-slate-900 rounded-xl px-3 py-2" placeholder="0" value={shiftForm.overtime_rate_per_hour} onChange={e => setShiftForm({ ...shiftForm, overtime_rate_per_hour: e.target.value })} />
+                <label className="text-[11px] text-muted">سعر الإضافي / ساعة (ج.م)</label>
+                <input type="number" step="0.01" className="bg-slate-50 dark:bg-slate-900 rounded-xl px-3 py-2 w-full" placeholder="0" value={shiftForm.overtime_rate_per_hour} onChange={e => setShiftForm({ ...shiftForm, overtime_rate_per_hour: e.target.value })} />
               </div>
               <div className="space-y-1 col-span-2">
                 <label className="text-[11px] text-muted">أيام العطلة الأسبوعية</label>
@@ -1770,7 +1985,6 @@ const AttendanceModule: React.FC<AttendanceModuleProps> = ({ initialTab }) => {
                         type="checkbox"
                         checked={shiftForm.weekly_off_days.includes(opt.value)}
                         onChange={(e) => {
-                          const exists = shiftForm.weekly_off_days.includes(opt.value);
                           const next = e.target.checked
                             ? [...shiftForm.weekly_off_days, opt.value]
                             : shiftForm.weekly_off_days.filter(v => v !== opt.value);
@@ -1790,8 +2004,9 @@ const AttendanceModule: React.FC<AttendanceModuleProps> = ({ initialTab }) => {
             <button
               className="mt-4 w-full bg-accent text-white py-3 rounded-2xl text-xs font-black flex items-center justify-center gap-2"
               onClick={() => handleCreate(
-                `${API_BASE_PATH}/api.php?module=attendance_shifts&action=create`,
+                `${API_BASE_PATH}/api.php?module=attendance_shifts&action=${editingShiftId ? 'update' : 'create'}`,
                 {
+                  ...(editingShiftId ? { id: editingShiftId } : {}),
                   ...shiftForm,
                   break_minutes: Number(shiftForm.break_minutes),
                   grace_in_minutes: Number(shiftForm.grace_in_minutes),
@@ -1804,12 +2019,13 @@ const AttendanceModule: React.FC<AttendanceModuleProps> = ({ initialTab }) => {
                   weekly_off_days: shiftForm.weekly_off_days.join(',')
                 },
                 () => {
-                  Swal.fire('تم', 'تم حفظ الوردية.', 'success');
+                  Swal.fire('تم', editingShiftId ? 'تم تحديث الوردية بنجاح.' : 'تم حفظ الوردية.', 'success');
+                  resetShiftForm();
                   fetchAll();
                 }
               )}
             >
-              <Save size={16}/> حفظ الوردية
+              <Save size={16}/> {editingShiftId ? 'حفظ التعديلات' : 'حفظ الوردية'}
             </button>
           </div>
           <div className="p-6 rounded-3xl border border-card shadow-sm card" style={{ backgroundColor: 'var(--card-bg)', color: 'var(--text)' }}>
@@ -1821,15 +2037,21 @@ const AttendanceModule: React.FC<AttendanceModuleProps> = ({ initialTab }) => {
                     <th className="px-3 py-2">الاسم</th>
                     <th className="px-3 py-2">الوقت</th>
                     <th className="px-3 py-2">سماح</th>
-                    <th className="px-3 py-2">العطلة الأسبوعية</th>
+                    <th className="px-3 py-2">خصم (تأخير/غياب)</th>
+                    <th className="px-3 py-2">العطلة</th>
+                    <th className="px-3 py-2">إجراءات</th>
                   </tr>
                 </thead>
                 <tbody>
                   {shifts.map((s: any) => (
                     <tr key={s.id} className="border-t border-slate-200/50">
                       <td className="px-3 py-2 font-bold">{s.name}</td>
-                      <td className="px-3 py-2">{s.start_time} - {s.end_time}</td>
-                      <td className="px-3 py-2">{s.grace_in_minutes}/{s.grace_out_minutes}</td>
+                      <td className="px-3 py-2">{String(s.start_time || '').slice(0, 5)} - {String(s.end_time || '').slice(0, 5)}</td>
+                      <td className="px-3 py-2">{s.grace_in_minutes}/{s.grace_out_minutes} د</td>
+                      <td className="px-3 py-2 text-[11px]">
+                        <div>تأخير: {s.late_penalty_per_minute} ج/د</div>
+                        <div>غياب: {s.absence_penalty_per_day} ج/يوم • إضافي: {s.overtime_rate_per_hour} ج/س</div>
+                      </td>
                       <td className="px-3 py-2">
                         {(s.weekly_off_days || '')
                           .toString()
@@ -1837,6 +2059,12 @@ const AttendanceModule: React.FC<AttendanceModuleProps> = ({ initialTab }) => {
                           .filter((v: string) => v !== '')
                           .map((v: string) => dayOptions.find(d => d.value === Number(v))?.label || v)
                           .join('، ') || '-'}
+                      </td>
+                      <td className="px-3 py-2">
+                        <div className="flex items-center gap-1">
+                          <button type="button" onClick={() => startEditShift(s)} className="p-1.5 rounded-lg bg-blue-50 text-blue-600 hover:bg-blue-100" title="تعديل"><Edit size={13} /></button>
+                          <button type="button" onClick={() => deleteShift(Number(s.id))} className="p-1.5 rounded-lg bg-rose-50 text-rose-600 hover:bg-rose-100" title="حذف"><Trash2 size={13} /></button>
+                        </div>
                       </td>
                     </tr>
                   ))}
@@ -1888,24 +2116,33 @@ const AttendanceModule: React.FC<AttendanceModuleProps> = ({ initialTab }) => {
                 <input type="date" className="bg-slate-50 dark:bg-slate-900 rounded-xl px-3 py-2" value={scheduleForm.valid_to} onChange={e => setScheduleForm({ ...scheduleForm, valid_to: e.target.value })} />
               </div>
             </div>
-            <button
-              className="mt-4 w-full bg-accent text-white py-3 rounded-2xl text-xs font-black"
-              onClick={() => handleCreate(
-                `${API_BASE_PATH}/api.php?module=attendance_schedules&action=create`,
-                {
-                  ...scheduleForm,
-                  employee_id: Number(scheduleForm.employee_id),
-                  shift_id: Number(scheduleForm.shift_id),
-                  day_of_week: Number(scheduleForm.day_of_week)
-                },
-                () => {
-                  Swal.fire('تم', 'تم حفظ الجدول.', 'success');
-                  fetchAll();
-                }
-              )}
-            >
-              حفظ الجدول
-            </button>
+            <div className="mt-4 flex gap-2">
+              <button
+                className="flex-1 bg-accent text-white py-3 rounded-2xl text-xs font-black"
+                onClick={() => handleCreate(
+                  `${API_BASE_PATH}/api.php?module=attendance_schedules&action=create`,
+                  {
+                    ...scheduleForm,
+                    employee_id: Number(scheduleForm.employee_id),
+                    shift_id: Number(scheduleForm.shift_id),
+                    day_of_week: Number(scheduleForm.day_of_week)
+                  },
+                  () => {
+                    Swal.fire('تم', 'تم حفظ الجدول.', 'success');
+                    fetchAll();
+                  }
+                )}
+              >
+                حفظ اليوم المحدد
+              </button>
+              <button
+                type="button"
+                className="flex-1 bg-emerald-600 hover:bg-emerald-700 text-white py-3 rounded-2xl text-xs font-black"
+                onClick={assignScheduleAllWorkDays}
+              >
+                تعيين لكل أيام العمل
+              </button>
+            </div>
           </div>
 
           <div className="p-6 rounded-3xl border border-card shadow-sm card" style={{ backgroundColor: 'var(--card-bg)', color: 'var(--text)' }}>
@@ -1917,14 +2154,18 @@ const AttendanceModule: React.FC<AttendanceModuleProps> = ({ initialTab }) => {
                     <th className="px-3 py-2">الموظف</th>
                     <th className="px-3 py-2">اليوم</th>
                     <th className="px-3 py-2">الوردية</th>
+                    <th className="px-3 py-2">حذف</th>
                   </tr>
                 </thead>
                 <tbody>
                   {schedules.map((s: any) => (
                     <tr key={s.id} className="border-t border-slate-200/50">
-                      <td className="px-3 py-2 font-bold">{employees.find(e => e.id === s.employee_id)?.name || s.employee_id}</td>
+                      <td className="px-3 py-2 font-bold">{employees.find(e => Number(e.id) === Number(s.employee_id))?.name || s.employee_id}</td>
                       <td className="px-3 py-2">{dayOptions.find(d => d.value === Number(s.day_of_week))?.label || s.day_of_week}</td>
-                      <td className="px-3 py-2">{shifts.find((sh: any) => sh.id === s.shift_id)?.name || s.shift_id}</td>
+                      <td className="px-3 py-2">{shifts.find((sh: any) => Number(sh.id) === Number(s.shift_id))?.name || s.shift_id}</td>
+                      <td className="px-3 py-2">
+                        <button type="button" onClick={() => deleteSchedule(Number(s.id))} className="p-1 rounded-lg bg-rose-50 text-rose-600 hover:bg-rose-100"><Trash2 size={13} /></button>
+                      </td>
                     </tr>
                   ))}
                 </tbody>
@@ -2040,9 +2281,9 @@ const AttendanceModule: React.FC<AttendanceModuleProps> = ({ initialTab }) => {
                 <tbody>
                   {logs.map((l: any) => (
                     <tr key={l.id} className="border-t border-slate-200/50">
-                      <td className="px-2 py-1">{employees.find(e => e.id === l.employee_id)?.name || l.device_user_id || '-'}</td>
-                      <td className="px-2 py-1">{l.check_time}</td>
-                      <td className="px-2 py-1">{l.direction}</td>
+                      <td className="px-2 py-1">{employees.find(e => Number(e.id) === Number(l.employee_id))?.name || l.device_user_id || '-'}</td>
+                      <td className="px-2 py-1" dir="ltr">{l.check_time}</td>
+                      <td className="px-2 py-1">{l.direction === 'in' ? 'دخول' : l.direction === 'out' ? 'خروج' : 'غير محدد'}</td>
                     </tr>
                   ))}
                 </tbody>
@@ -2083,17 +2324,240 @@ const AttendanceModule: React.FC<AttendanceModuleProps> = ({ initialTab }) => {
               <tbody>
                 {summaries.map((s: any) => (
                   <tr key={s.id} className="border-t border-slate-200/50">
-                    <td className="px-2 py-1">{s.employee_name}</td>
+                    <td className="px-2 py-1 font-bold">{s.employee_name}</td>
                     <td className="px-2 py-1">{s.work_date}</td>
-                    <td className="px-2 py-1">{s.first_in || '-'}</td>
-                    <td className="px-2 py-1">{s.last_out || '-'}</td>
+                    <td className="px-2 py-1" dir="ltr">{s.first_in || '-'}</td>
+                    <td className="px-2 py-1" dir="ltr">{s.last_out || '-'}</td>
                     <td className="px-2 py-1">{s.late_minutes}</td>
                     <td className="px-2 py-1">{s.early_leave_minutes}</td>
-                    <td className="px-2 py-1">{s.status}</td>
+                    <td className="px-2 py-1">
+                      {s.status === 'present' ? 'حاضر' : s.status === 'late' ? 'متأخر' : s.status === 'absent' ? 'غائب' : s.status === 'holiday' ? 'إجازة' : s.status}
+                    </td>
                   </tr>
                 ))}
               </tbody>
             </table>
+          </div>
+        </div>
+      )}
+
+      {activeTab === 'salaries' && (
+        <div className="space-y-5">
+          {/* ── Filter & Action Bar ── */}
+          <div className="p-6 rounded-3xl border border-card shadow-sm card print:hidden" style={{ backgroundColor: 'var(--card-bg)', color: 'var(--text)' }}>
+            <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-4 pb-4 border-b border-slate-200/60 dark:border-slate-700/60">
+              <div>
+                <h3 className="font-black text-base flex items-center gap-2">
+                  <Coins size={20} className="text-emerald-600" />
+                  <span>رواتب الموظفين المربوطين بالبصمة</span>
+                </h3>
+                <p className="text-xs text-muted mt-0.5">
+                  حساب فعلي للرواتب يشمل الحضور، الغياب، التأخير، الإضافي، والسلف والمكافآت والجزاءات مع توضيح سبب كل خصم أو زيادة
+                </p>
+              </div>
+              <div className="flex flex-wrap items-center gap-2">
+                <button
+                  type="button"
+                  disabled={salaryLoading}
+                  onClick={() => fetchEmployeeSalaries(true)}
+                  className="px-4 py-2 bg-emerald-600 hover:bg-emerald-700 text-white rounded-xl text-xs font-black flex items-center gap-2 shadow-sm disabled:opacity-50"
+                >
+                  <RefreshCw size={14} className={salaryLoading ? 'animate-spin' : ''} />
+                  <span>حساب وتحديث الرواتب</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={exportSalariesExcel}
+                  className="px-4 py-2 bg-blue-600 hover:bg-blue-700 text-white rounded-xl text-xs font-black flex items-center gap-2 shadow-sm"
+                >
+                  <FileSpreadsheet size={14} />
+                  <span>تصدير Excel</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => window.print()}
+                  className="px-4 py-2 bg-slate-800 hover:bg-slate-900 text-white rounded-xl text-xs font-black flex items-center gap-2 shadow-sm"
+                >
+                  <Printer size={14} />
+                  <span>طباعة</span>
+                </button>
+              </div>
+            </div>
+
+            <div className="pt-4 flex flex-wrap items-end gap-3 text-xs">
+              <div className="space-y-1">
+                <label className="text-[11px] text-muted font-bold block">اختر الشهر</label>
+                <input
+                  type="month"
+                  value={salaryMonth}
+                  onChange={e => handleSalaryMonthChange(e.target.value)}
+                  className="bg-slate-50 dark:bg-slate-900 border border-slate-200 dark:border-slate-700 rounded-xl px-3 py-2 font-bold"
+                />
+              </div>
+              <div className="space-y-1">
+                <label className="text-[11px] text-muted font-bold block">من تاريخ</label>
+                <input
+                  type="date"
+                  value={salaryRange.start_date}
+                  onChange={e => setSalaryRange({ ...salaryRange, start_date: e.target.value })}
+                  className="bg-slate-50 dark:bg-slate-900 border border-slate-200 dark:border-slate-700 rounded-xl px-3 py-2 font-bold"
+                />
+              </div>
+              <div className="space-y-1">
+                <label className="text-[11px] text-muted font-bold block">إلى تاريخ</label>
+                <input
+                  type="date"
+                  value={salaryRange.end_date}
+                  onChange={e => setSalaryRange({ ...salaryRange, end_date: e.target.value })}
+                  className="bg-slate-50 dark:bg-slate-900 border border-slate-200 dark:border-slate-700 rounded-xl px-3 py-2 font-bold"
+                />
+              </div>
+            </div>
+          </div>
+
+          {/* ── KPI Summary Cards ── */}
+          <div className="grid grid-cols-2 lg:grid-cols-5 gap-3 print:hidden">
+            <div className="p-4 rounded-2xl border border-card card" style={{ backgroundColor: 'var(--card-bg)', color: 'var(--text)' }}>
+              <div className="text-[11px] text-muted font-bold">الموظفون المربوطون</div>
+              <div className="text-xl font-black mt-1">{salaryTotals.employees_count || 0}</div>
+            </div>
+            <div className="p-4 rounded-2xl border border-card card" style={{ backgroundColor: 'var(--card-bg)', color: 'var(--text)' }}>
+              <div className="text-[11px] text-muted font-bold">إجمالي الرواتب الأساسية</div>
+              <div className="text-lg font-black mt-1">{Number(salaryTotals.base_salary || 0).toLocaleString('en-US', { maximumFractionDigits: 2 })} ج.م</div>
+            </div>
+            <div className="p-4 rounded-2xl border border-emerald-200 dark:border-emerald-800 bg-emerald-50/60 dark:bg-emerald-950/20">
+              <div className="text-[11px] text-emerald-700 dark:text-emerald-400 font-bold">إجمالي الزيادات والإضافي</div>
+              <div className="text-lg font-black text-emerald-700 dark:text-emerald-300 mt-1">+{Number(salaryTotals.total_additions || 0).toLocaleString('en-US', { maximumFractionDigits: 2 })} ج.م</div>
+            </div>
+            <div className="p-4 rounded-2xl border border-rose-200 dark:border-rose-800 bg-rose-50/60 dark:bg-rose-950/20">
+              <div className="text-[11px] text-rose-700 dark:text-rose-400 font-bold">إجمالي الخصومات</div>
+              <div className="text-lg font-black text-rose-700 dark:text-rose-300 mt-1">-{Number(salaryTotals.total_deductions || 0).toLocaleString('en-US', { maximumFractionDigits: 2 })} ج.م</div>
+            </div>
+            <div className="p-4 rounded-2xl border-2 border-emerald-500 bg-emerald-600 text-white shadow-md col-span-2 lg:col-span-1">
+              <div className="text-[11px] font-bold opacity-90">صافي الرواتب المستحقة</div>
+              <div className="text-xl font-black mt-1">{Number(salaryTotals.net_salary || 0).toLocaleString('en-US', { maximumFractionDigits: 2 })} ج.م</div>
+            </div>
+          </div>
+
+          {/* ── Detailed Salaries Table ── */}
+          <div className="rounded-3xl border border-card shadow-sm card overflow-hidden" style={{ backgroundColor: 'var(--card-bg)', color: 'var(--text)' }}>
+            <div className="px-6 py-4 border-b border-slate-200/60 dark:border-slate-700/60 flex items-center justify-between">
+              <h4 className="font-black text-sm">كشف رواتب الموظفين الفعلي — من {salaryRange.start_date} إلى {salaryRange.end_date}</h4>
+              <span className="text-xs font-bold text-muted">{salaryRows.length} موظف</span>
+            </div>
+            <div className="overflow-x-auto">
+              <table className="w-full text-xs text-right border-collapse">
+                <thead className="bg-slate-100 dark:bg-slate-800/80 text-slate-700 dark:text-slate-200 font-black">
+                  <tr>
+                    <th className="px-3 py-3 border-b border-slate-200 dark:border-slate-700 text-center w-10">م</th>
+                    <th className="px-3 py-3 border-b border-slate-200 dark:border-slate-700">الموظف / البصمة</th>
+                    <th className="px-3 py-3 border-b border-slate-200 dark:border-slate-700">الوردية</th>
+                    <th className="px-3 py-3 border-b border-slate-200 dark:border-slate-700 text-center">الراتب الأساسي</th>
+                    <th className="px-3 py-3 border-b border-slate-200 dark:border-slate-700">ملخص الحضور</th>
+                    <th className="px-3 py-3 border-b border-slate-200 dark:border-slate-700">المبلغ المخصوم والسبب</th>
+                    <th className="px-3 py-3 border-b border-slate-200 dark:border-slate-700">الزيادة والسبب</th>
+                    <th className="px-3 py-3 border-b border-slate-200 dark:border-slate-700 text-center">إجمالي الراتب المستحق</th>
+                  </tr>
+                </thead>
+                <tbody className="divide-y divide-slate-200/70 dark:divide-slate-700/70">
+                  {salaryLoading ? (
+                    <tr>
+                      <td colSpan={8} className="py-12 text-center text-muted font-bold">
+                        <div className="flex items-center justify-center gap-2">
+                          <RefreshCw size={16} className="animate-spin text-emerald-600" />
+                          <span>جاري حساب رواتب الموظفين...</span>
+                        </div>
+                      </td>
+                    </tr>
+                  ) : salaryRows.length === 0 ? (
+                    <tr>
+                      <td colSpan={8} className="py-12 text-center text-muted font-bold">
+                        لا يوجد موظفون مربوطون بجهاز البصمة حالياً. اربط الموظفين من تبويب "الأجهزة" أولاً.
+                      </td>
+                    </tr>
+                  ) : (
+                    salaryRows.map((r: any) => (
+                      <tr key={r.employee_id} className="hover:bg-slate-50/70 dark:hover:bg-slate-800/40 align-top">
+                        <td className="px-3 py-3 text-center font-bold">{r.seq}</td>
+                        <td className="px-3 py-3">
+                          <div className="font-black text-sm">{r.employee_name}</div>
+                          <div className="text-[11px] text-muted">{r.job_title}</div>
+                          <div className="text-[10px] text-blue-600 dark:text-blue-400 font-bold mt-0.5">بصمة: {r.device_codes}</div>
+                        </td>
+                        <td className="px-3 py-3 font-bold">{r.shift_name}</td>
+                        <td className="px-3 py-3 text-center font-black">
+                          {Number(r.base_salary || 0).toLocaleString('en-US', { maximumFractionDigits: 2 })} ج.م
+                        </td>
+                        <td className="px-3 py-3 text-[11px] space-y-0.5 whitespace-nowrap">
+                          <div className="text-emerald-700 dark:text-emerald-400 font-bold">حضور: {r.present_days} يوم</div>
+                          <div className={r.absent_days > 0 ? 'text-rose-600 font-bold' : 'text-muted'}>غياب: {r.absent_days} يوم</div>
+                          <div className={r.late_minutes > 0 ? 'text-amber-600 font-bold' : 'text-muted'}>تأخير: {r.late_minutes} د</div>
+                          {r.early_leave_minutes > 0 && <div className="text-amber-600 font-bold">خروج مبكر: {r.early_leave_minutes} د</div>}
+                          {r.overtime_hours > 0 && <div className="text-blue-600 font-bold">إضافي: {r.overtime_hours} ساعة</div>}
+                        </td>
+                        <td className="px-3 py-3">
+                          {Number(r.total_deductions || 0) > 0 ? (
+                            <div className="space-y-1">
+                              <div className="font-black text-rose-600 dark:text-rose-400">
+                                - {Number(r.total_deductions).toLocaleString('en-US', { maximumFractionDigits: 2 })} ج.م
+                              </div>
+                              <ul className="space-y-0.5 text-[11px] text-rose-700/90 dark:text-rose-300">
+                                {(r.deduction_items || []).map((d: any, idx: number) => (
+                                  <li key={idx} className="flex items-center justify-between gap-2 bg-rose-50 dark:bg-rose-950/30 px-2 py-0.5 rounded-lg">
+                                    <span>• {d.reason}</span>
+                                    <span className="font-bold whitespace-nowrap">{Number(d.amount).toLocaleString('en-US', { maximumFractionDigits: 2 })} ج.م</span>
+                                  </li>
+                                ))}
+                              </ul>
+                            </div>
+                          ) : (
+                            <span className="text-muted">لا يوجد خصم (0)</span>
+                          )}
+                        </td>
+                        <td className="px-3 py-3">
+                          {Number(r.total_additions || 0) > 0 ? (
+                            <div className="space-y-1">
+                              <div className="font-black text-emerald-600 dark:text-emerald-400">
+                                + {Number(r.total_additions).toLocaleString('en-US', { maximumFractionDigits: 2 })} ج.م
+                              </div>
+                              <ul className="space-y-0.5 text-[11px] text-emerald-700/90 dark:text-emerald-300">
+                                {(r.addition_items || []).map((a: any, idx: number) => (
+                                  <li key={idx} className="flex items-center justify-between gap-2 bg-emerald-50 dark:bg-emerald-950/30 px-2 py-0.5 rounded-lg">
+                                    <span>• {a.reason}</span>
+                                    <span className="font-bold whitespace-nowrap">{Number(a.amount).toLocaleString('en-US', { maximumFractionDigits: 2 })} ج.م</span>
+                                  </li>
+                                ))}
+                              </ul>
+                            </div>
+                          ) : (
+                            <span className="text-muted">لا توجد زيادة (0)</span>
+                          )}
+                        </td>
+                        <td className="px-3 py-3 text-center">
+                          <div className="inline-block px-3 py-1.5 rounded-xl bg-emerald-100 dark:bg-emerald-900/40 text-emerald-900 dark:text-emerald-200 font-black text-sm">
+                            {Number(r.net_salary || 0).toLocaleString('en-US', { maximumFractionDigits: 2 })} ج.م
+                          </div>
+                        </td>
+                      </tr>
+                    ))
+                  )}
+                </tbody>
+                {salaryRows.length > 0 && (
+                  <tfoot className="bg-slate-100 dark:bg-slate-800 font-black text-xs border-t-2 border-slate-300 dark:border-slate-600">
+                    <tr>
+                      <td colSpan={3} className="px-3 py-3 text-sm">الإجمالي العام ({salaryRows.length} موظف)</td>
+                      <td className="px-3 py-3 text-center">{Number(salaryTotals.base_salary || 0).toLocaleString('en-US', { maximumFractionDigits: 2 })} ج.م</td>
+                      <td className="px-3 py-3 text-[11px]">حضور: {salaryTotals.present_days || 0} • غياب: {salaryTotals.absent_days || 0}</td>
+                      <td className="px-3 py-3 text-rose-600 dark:text-rose-400">- {Number(salaryTotals.total_deductions || 0).toLocaleString('en-US', { maximumFractionDigits: 2 })} ج.م</td>
+                      <td className="px-3 py-3 text-emerald-600 dark:text-emerald-400">+ {Number(salaryTotals.total_additions || 0).toLocaleString('en-US', { maximumFractionDigits: 2 })} ج.م</td>
+                      <td className="px-3 py-3 text-center text-sm bg-emerald-600 text-white">
+                        {Number(salaryTotals.net_salary || 0).toLocaleString('en-US', { maximumFractionDigits: 2 })} ج.م
+                      </td>
+                    </tr>
+                  </tfoot>
+                )}
+              </table>
+            </div>
           </div>
         </div>
       )}

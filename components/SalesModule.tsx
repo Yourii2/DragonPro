@@ -4,7 +4,7 @@ import { API_BASE_PATH } from '../services/apiConfig';
 import { formatOrderTime, formatLocalDate } from '../services/dateUtils';
 import { assetUrl } from '../services/assetUrl';
 import { attachPersistedOrderIdentity } from '../services/orderImportResponse';
-import { Calendar, ShoppingCart, Printer, History, Search, PlusCircle, MinusCircle, UploadCloud, FileText, RefreshCcw, ClipboardPaste, MapPin, Phone, User, CheckSquare, Square, Eye, Edit, ChevronRight, AlertTriangle, AlertCircle, Lock } from 'lucide-react';
+import { Calendar, ShoppingCart, Printer, History, Search, PlusCircle, MinusCircle, UploadCloud, FileText, RefreshCcw, ClipboardPaste, MapPin, Phone, User, CheckSquare, Square, Eye, Edit, ChevronRight, AlertTriangle, AlertCircle, Lock, Save } from 'lucide-react';
 import Swal from 'sweetalert2';
 import CustomSelect from './CustomSelect';
 import Barcode from './Barcode';
@@ -3324,11 +3324,24 @@ const OrdersModule: React.FC<OrdersModuleProps> = ({ initialView }) => {
             </div>
           </div>
           {parsedOrders.length > 0 && (
-            <div className="space-y-4">
+            <div className="space-y-4 pb-20">
               <div className="flex justify-between items-center">
                 <h3 className="font-bold text-slate-800 dark:text-slate-100">المعاينة ({parsedOrders.length})</h3>
-                <button onClick={handleConfirmImport} className="bg-emerald-600 text-white px-6 py-2 rounded-xl font-bold shadow-lg">
+                <button onClick={handleConfirmImport} className="bg-emerald-600 hover:bg-emerald-700 text-white px-6 py-2 rounded-xl font-bold shadow-lg flex items-center gap-2 transition-colors">
+                  <Save size={16} />
                   حفظ الكل
+                </button>
+              </div>
+
+              {/* Floating Save All button that stays visible while scrolling through long order lists */}
+              <div className="fixed bottom-6 left-6 z-50 print:hidden">
+                <button
+                  type="button"
+                  onClick={handleConfirmImport}
+                  className="bg-emerald-600 hover:bg-emerald-700 active:scale-95 text-white px-6 py-3.5 rounded-2xl font-black text-sm shadow-2xl shadow-emerald-600/40 border-2 border-emerald-400/50 flex items-center gap-2.5 transition-all"
+                >
+                  <Save size={18} />
+                  <span>حفظ الكل ({parsedOrders.length})</span>
                 </button>
               </div>
 

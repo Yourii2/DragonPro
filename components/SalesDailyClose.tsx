@@ -1565,6 +1565,119 @@ const SalesDailyClose: React.FC = () => {
           body: JSON.stringify({ rep_id: Number(selectedRepId), treasury_id: selectedTreasuryId ? Number(selectedTreasuryId) : null, paid_amount: amount, direction: settlementDirection, event_date: formatLocalDate(), notes: 'اغلاق اليوميه تلقائيا', employee: currentEmpName, created_by: currentUserId })
         }).catch(() => null);
 
+        const closeEstimatedRemaining = amount === 0 ? repBalance : (settlementDirection === 'collect' ? (repBalance + amount) : (repBalance - amount));
+        const closeTreasuryLabel = isSplitPayment
+          ? `مزدوج (كاش: ${money(cashPaidAmount)} ج.م + إلكتروني: ${money(electronicPaidAmount)} ج.م)`
+          : (selectedTreasuryName || 'مدفوعات إليكترونية');
+        const closeNowTime = new Date().toLocaleTimeString('ar-EG', { hour: '2-digit', minute: '2-digit' });
+
+        const snapDelivFull = finalDeliveredList.filter(o => computeDeliveredNetPieces(o) > 0 && computeReturnedPieces(o) === 0);
+        const snapDelivPartial = finalDeliveredList.filter(o => computeDeliveredNetPieces(o) > 0 && computeReturnedPieces(o) > 0);
+        const snapRetFull = finalReturnedList.filter(o => computeReturnedPieces(o) > 0 && !isOrderPartialReturnInReturnedList(o));
+        const snapRetPartial = finalReturnedList.filter(o => computeReturnedPieces(o) > 0 && isOrderPartialReturnInReturnedList(o));
+        const snapSum = (arr: any[], fn: (o: any) => number) => arr.reduce((s, x) => s + fn(x), 0);
+
+        const closeSnapshot = {
+          version: 1,
+          daily_code: openDailyInfo?.daily_code || (openDailyInfo?.id ? `DLY-${String(openDailyInfo.id).padStart(5, '0')}` : '---'),
+          rep_id: Number(selectedRepId),
+          rep_name: selectedRep?.name || '',
+          employee: currentEmpName || userDefaults?.name || userDefaults?.username || '',
+          closed_date: formatLocalDate(),
+          closed_time: closeNowTime,
+          treasury_label: closeTreasuryLabel,
+          payment_amount: amount,
+          payment_action: amount === 0 ? 'none' : settlementDirection,
+          settlement_direction: settlementDirection,
+          rep_balance_before_close: repBalance,
+          current_debt: currentDebt,
+          total_required_before_returns: totalRequiredBeforeReturns,
+          net_after_returns: netAfterReturns,
+          estimated_remaining: closeEstimatedRemaining,
+          interim_payment_amount: interimPaymentAmount,
+          interim_payments: (interimPaymentsList || []).map((p: any) => ({
+            payment_id: p.payment_id ?? p.id ?? null,
+            amount: Number(p.amount || 0),
+            treasury_id: p.treasury_id ?? null,
+            treasury_name: treasuries.find(t => String(t.id) === String(p.treasury_id))?.name || p.treasury_name || 'خزينة',
+            date: p.date || '',
+            time: p.time || '',
+            created_at: p.created_at || '',
+            datetime: p.datetime || '',
+            notes: p.notes || '',
+            employee: p.employee || ''
+          })),
+          rep_tx_type: repTxType,
+          rep_tx_amount: repTxAmount,
+          summary: {
+            delivered: {
+              count: finalDeliveredList.length,
+              pieces: deliveredPieces,
+              amount: deliveredValue,
+              full_count: snapDelivFull.length,
+              full_pieces: snapSum(snapDelivFull, computeDeliveredNetPieces),
+              full_amount: snapSum(snapDelivFull, computeDeliveredNetValue),
+              partial_count: snapDelivPartial.length,
+              partial_pieces: snapSum(snapDelivPartial, computeDeliveredNetPieces),
+              partial_amount: snapSum(snapDelivPartial, computeDeliveredNetValue),
+            },
+            returned: {
+              count: finalReturnedList.length,
+              pieces: returnedPieces,
+              amount: returnedValue,
+              full_count: snapRetFull.length,
+              full_pieces: snapSum(snapRetFull, computeReturnedPieces),
+              full_amount: snapSum(snapRetFull, computeReturnedOrderValue),
+              partial_count: snapRetPartial.length,
+              partial_pieces: snapSum(snapRetPartial, computeReturnedPieces),
+              partial_amount: snapSum(snapRetPartial, computeReturnedOrderValue),
+            },
+            deferred: {
+              count: deferredOrders.length,
+              pieces: deferredPieces,
+              amount: deferredValue,
+            },
+            active: {
+              count: activeOrders.length,
+              pieces: activeOrders.reduce((s, o) => s + computePieces(o), 0),
+              amount: activeOrders.reduce((s, o) => s + computeActiveOrderDisplayValue(o), 0),
+            }
+          },
+          delivered_orders: finalDeliveredList.map(o => ({
+            id: o.order_id ?? o.id,
+            order_number: o.orderNumber || o.order_number || String(o.id || ''),
+            customer_name: o.customerName || o.customer_name || o.name || '',
+            pieces: computeDeliveredNetPieces(o),
+            value: computeDeliveredNetValue(o),
+            is_partial: isPartialDeliveryOrder(o),
+            is_exchange: isVisualExchangeOrder(o),
+          })),
+          returned_orders: finalReturnedList.map(o => ({
+            id: o.order_id ?? o.id,
+            order_number: o.orderNumber || o.order_number || String(o.id || ''),
+            customer_name: o.customerName || o.customer_name || o.name || '',
+            pieces: computeReturnedPieces(o),
+            value: computeReturnedOrderValue(o),
+            is_partial: isOrderPartialReturnInReturnedList(o),
+            is_exchange: isVisualExchangeOrder(o),
+          })),
+          deferred_orders: deferredOrders.map(o => ({
+            id: o.order_id ?? o.id,
+            order_number: o.orderNumber || o.order_number || String(o.id || ''),
+            customer_name: o.customerName || o.customer_name || o.name || '',
+            pieces: computePieces(o),
+            value: computeOrderValueWithoutShipping(o),
+          })),
+          active_orders: activeOrders.map(o => ({
+            id: o.order_id ?? o.id,
+            order_number: o.orderNumber || o.order_number || String(o.id || ''),
+            customer_name: o.customerName || o.customer_name || o.name || '',
+            pieces: computePieces(o),
+            value: computeActiveOrderDisplayValue(o),
+            status: String(o.status || o.order_status || o.journal_status || '').toLowerCase(),
+          })),
+        };
+
         const closeResp = await fetch(`${API_BASE_PATH}/api.php?module=sales&action=closeRepDaily`, {
           method: 'POST', headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({
@@ -1575,7 +1688,7 @@ const SalesDailyClose: React.FC = () => {
             prev_balance: repBalance,
             payment_amount: amount,
             payment_action: amount === 0 ? 'none' : settlementDirection,
-            balance_after_payment: amount === 0 ? repBalance : (settlementDirection === 'collect' ? (repBalance + amount) : (repBalance - amount)),
+            balance_after_payment: closeEstimatedRemaining,
             delivered_orders_count: finalDeliveredList.length,
             delivered_pieces: deliveredPieces,
             delivered_value: deliveredValue,
@@ -1584,7 +1697,8 @@ const SalesDailyClose: React.FC = () => {
             returned_value: returnedValue,
             postponed_orders_count: deferredOrders.length,
             postponed_pieces: deferredPieces,
-            postponed_value: deferredValue
+            postponed_value: deferredValue,
+            close_snapshot: closeSnapshot
           })
         });
         const closeJson = await closeResp.json().catch(() => null);
