@@ -604,6 +604,55 @@ const AttendanceModule: React.FC<AttendanceModuleProps> = ({ initialTab }) => {
     });
   };
 
+  const exportLogsExcel = async () => {
+    const rowsToExport = logEmpFilter
+      ? logs.filter((l: any) => Number(l.employee_id) === Number(logEmpFilter))
+      : logs;
+    if (!rowsToExport.length) {
+      Swal.fire('تنبيه', 'لا توجد سجلات حضور وانصراف لتصديرها. اضغط "عرض" أولاً.', 'info');
+      return;
+    }
+    try {
+      const wb = new ExcelJS.Workbook();
+      const ws = wb.addWorksheet('سجلات الحضور والانصراف', { views: [{ rightToLeft: true }] });
+      ws.columns = [
+        { header: 'م', key: 'seq', width: 6 },
+        { header: 'الموظف / الكود', key: 'employee', width: 24 },
+        { header: 'كود البصمة', key: 'device_user_id', width: 14 },
+        { header: 'التاريخ', key: 'date', width: 14 },
+        { header: 'الوقت', key: 'time', width: 14 },
+        { header: 'الاتجاه', key: 'direction', width: 14 },
+        { header: 'المصدر', key: 'source', width: 14 },
+      ];
+      ws.getRow(1).font = { bold: true };
+      rowsToExport.forEach((l: any, idx: number) => {
+        const empName = employees.find(e => Number(e.id) === Number(l.employee_id))?.name || `كود #${l.device_user_id || '-'}`;
+        const ct = String(l.check_time || '');
+        ws.addRow({
+          seq: idx + 1,
+          employee: empName,
+          device_user_id: l.device_user_id || '-',
+          date: ct.slice(0, 10) || '-',
+          time: ct.slice(11, 19) || '-',
+          direction: l.direction === 'in' ? 'دخول' : l.direction === 'out' ? 'خروج' : 'غير محدد',
+          source: l.source || '-',
+        });
+      });
+      const buf = await wb.xlsx.writeBuffer();
+      const blob = new Blob([buf], { type: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet' });
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement('a');
+      a.href = url;
+      a.download = `سجلات_الحضور_والانصراف_${logRange.start_date}_إلى_${logRange.end_date}.xlsx`;
+      document.body.appendChild(a);
+      a.click();
+      document.body.removeChild(a);
+      URL.revokeObjectURL(url);
+    } catch {
+      Swal.fire('خطأ', 'تعذر تصدير ملف الإكسيل.', 'error');
+    }
+  };
+
   const exportSummaryExcel = async () => {
     const rowsToExport = summaryEmpFilter
       ? summaries.filter((s: any) => Number(s.employee_id) === Number(summaryEmpFilter))
@@ -2782,6 +2831,8 @@ const AttendanceModule: React.FC<AttendanceModuleProps> = ({ initialTab }) => {
                   <input type="date" className="bg-slate-50 dark:bg-slate-900 rounded-xl px-3 py-2" value={logRange.end_date} onChange={e => setLogRange({ ...logRange, end_date: e.target.value })} />
                 </div>
                 <button className="px-4 py-2 bg-blue-600 text-white font-black rounded-xl text-xs flex items-center gap-1" onClick={fetchLogs}><RefreshCw size={14}/> عرض</button>
+                <button type="button" className="px-3 py-2 bg-emerald-600 hover:bg-emerald-700 text-white font-black rounded-xl text-xs flex items-center gap-1" onClick={exportLogsExcel}><FileSpreadsheet size={14}/> تصدير Excel</button>
+                <button type="button" className="px-3 py-2 bg-slate-800 hover:bg-slate-900 text-white font-black rounded-xl text-xs flex items-center gap-1" onClick={() => window.print()}><Printer size={14}/> طباعة</button>
               </div>
             </div>
             <div className="max-h-96 overflow-y-auto">
